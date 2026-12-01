@@ -1,3 +1,8 @@
+import type { LocatorTraversalReporter } from '../../protection/diagnostics';
+import type { AssistantConfig } from '../../protection/assistant';
+import type { SdkModelHost } from '../remoteSdk/builder';
+import type { ServerToolResultFields } from './types';
+import { validateChatIncludes } from './results';
 /**
  * OpenAI-compatible chat completions service for agents.
  *
@@ -19,12 +24,13 @@
  * ```
  */
 import { nanoid } from 'nanoid';
-import { AgentCapabilities } from 'librechat-data-provider';
+import { ErrorTypes, AgentCapabilities, EModelEndpoint } from 'librechat-data-provider';
 import type {
   FiltersConfig,
   MessageFilterConfig,
   MessageFilterPiiConfig,
   StatefulCodeEnvironment,
+  TAgentsEndpoint,
 } from 'librechat-data-provider';
 import type { Response as ServerResponse, Request } from 'express';
 import type {
@@ -43,7 +49,9 @@ import type {
   TextContentFragment,
   FileContentInput,
 } from '~/protection';
-import type { OpenAIStreamHandlerConfig, EventHandler } from './handlers';
+import type { InitializeAgentParams as CoreInitializeAgentParams } from '../initialize';
+import type { OpenAIStreamWriterConfig, EventHandler } from './handlers';
+import type { LangfuseTraceContext } from '~/langfuse/identity';
 import type { MCPRuntimeRequestBody } from '~/mcp/request';
 import type { ToolExecuteOptions } from '../handlers';
 import {
@@ -59,6 +67,7 @@ import {
   createOpenAIContentAggregator,
   createOpenAIStreamTracker,
   createOpenAIHandlers,
+  completeOpenAIToolCalls,
   sendFinalChunk,
   createChunk,
   writeSSE,
@@ -69,24 +78,22 @@ import {
 } from '~/middleware/modelBoundContent';
 import { contentFilterBlockResponse, isContentFilterError } from '~/middleware/contentFilter';
 import { contentFilterUninspectableResponse } from '~/protection/files';
+import { requiresAssistantProtection } from '../../protection/assistant';
+import { resolveToolRoleGrants } from '../../tools/rolePermissions';
 import { createMCPRuntimeRequestBody } from '~/mcp/request';
+import { getUserFacingProviderError } from '../errors';
 import { collectReachableAgents } from '../traversal';
+import { resolveRecursionLimit } from '../config';
 import { getDynamicToolContexts } from '../hitl';
 import { createSafeUser } from '~/utils';
-
-const GENERIC_PROVIDER_ERROR = 'An error occurred while processing the request';
-
-function getUserFacingProviderError(error: unknown, protectionEnabled: boolean): string {
-  if (protectionEnabled) {
-    return GENERIC_PROVIDER_ERROR;
-  }
-  return error instanceof Error ? error.message : 'An error occurred';
-}
+import { createApiModelCallbacks } from '../policy';
 
 /**
  * Dependencies for the chat completion service
  */
 export interface ChatCompletionDependencies {
+  sdkModelHost?: SdkModelHost;
+  readonly onTraversalFailure?: LocatorTraversalReporter;
   /** Get agent by ID */
   getAgent: (params: { id: string }) => Promise<Agent | null>;
   /** Initialize agent for use */
@@ -123,8 +130,24 @@ export interface ChatCompletionDependencies {
    * keep tenant tracing and code execution working.
    */
   appConfig?: AppConfig;
+  /**
+   * Supply to have `codeEnvAvailable` and `fileSearchAvailable` respect the
+   * caller's `RUN_CODE` / `FILE_SEARCH` grants as well as the deployment
+   * capabilities. Optional so existing embedders keep their current behavior;
+   * without it this route is gated by capability alone.
+   */
+  getRoleByName?: Parameters<typeof resolveToolRoleGrants>[0]['getRoleByName'];
   /** Tool execute options for event-driven tool execution */
   toolExecuteOptions?: ToolExecuteOptions;
+  /**
+   * Resolves an agent's `instructionsPrompt` link. Unlike `getRoleByName`,
+   * this has no default resolution path — the embedder must build it (a
+   * prompt service, cache, and logger) and supply it here for a linked agent
+   * to receive resolved instructions instead of falling back to empty.
+   */
+  resolveLinkedInstructions?: CoreInitializeAgentParams['resolveLinkedInstructions'];
+  /** Forwarded to `initializeAgent`; defaults to `true` when omitted. */
+  recordLinkedPromptUsage?: CoreInitializeAgentParams['recordLinkedPromptUsage'];
 }
 
 /**
@@ -171,6 +194,7 @@ interface InitializedAgent {
   subagentAgentConfigs?: InitializedAgent[];
   /** Names of tools with the host-injected `intent` label param (see `agents/intent.ts`). */
   intentToolNames?: string[];
+  recursion_limit?: number;
   [key: string]: unknown;
 }
 
@@ -180,12 +204,14 @@ interface InitializedAgent {
 interface InitializeAgentParams {
   req: Request;
   res: ServerResponse;
+  /** Cancellation signal owned by this chat-completion request. */
+  signal?: CoreInitializeAgentParams['signal'];
   agent: Agent;
   conversationId?: string | null;
   parentMessageId?: string | null;
   requestBody?: MCPRuntimeRequestBody;
   requestFiles?: unknown[];
-  loadTools?: LoadToolsFn;
+  loadTools?: NonNullable<CoreInitializeAgentParams['loadTools']>;
   endpointOption?: Record<string, unknown>;
   allowedProviders: Set<string>;
   isInitialAgent?: boolean;
@@ -198,6 +224,28 @@ interface InitializeAgentParams {
    * skips the expansion (same semantics as the in-repo controllers).
    */
   codeEnvAvailable?: boolean;
+  /**
+   * Whether `file_search` is available to this caller — the capability AND, when
+   * the embedder wires `getRoleByName`, the `FILE_SEARCH` grant. Read only when
+   * re-hydrating a conversation's prior-turn files; absent / `undefined` leaves
+   * that priming unconditional.
+   */
+  fileSearchAvailable?: boolean;
+  /**
+   * Resolves the `WEB_SEARCH` role grant. `initializeAgent` calls it only when an
+   * agent's built provider config turns native web search on, and strips that
+   * search when it resolves `false`.
+   */
+  resolveWebSearchGrant?: () => Promise<boolean>;
+  /**
+   * Resolves this agent's `instructionsPrompt` link (a linked native or Langfuse
+   * prompt group). `initializeAgent` calls it only when the agent carries a
+   * resolvable link; absent, a linked agent falls back to empty instructions
+   * with a warning, since there is no default resolution path.
+   */
+  resolveLinkedInstructions?: CoreInitializeAgentParams['resolveLinkedInstructions'];
+  /** Forwarded to `initializeAgent`; defaults to `true` when omitted. */
+  recordLinkedPromptUsage?: CoreInitializeAgentParams['recordLinkedPromptUsage'];
   /**
    * Whether the admin-level `stateful_code_sessions` capability is enabled.
    * Threaded to `initializeAgent` alongside `codeEnvAvailable` so this
@@ -250,9 +298,15 @@ type LoadToolsFn = (params: {
 /**
  * Create run function type
  */
-type CreateRunAppConfig = Pick<AppConfig, 'endpoints' | 'filters' | 'langfuse' | 'messageFilter'>;
+type CreateRunAppConfig = Pick<
+  AppConfig,
+  'endpoints' | 'filters' | 'langfuse' | 'interfaceConfig' | 'messageFilter'
+>;
 
 type CreateRunFn = (params: {
+  sdkModelHost?: SdkModelHost;
+  eagerToolExecution?: boolean;
+  modelCallbacks?: ReturnType<typeof createApiModelCallbacks>;
   agents: unknown[];
   messages: unknown[];
   runId: string;
@@ -260,6 +314,7 @@ type CreateRunFn = (params: {
   customHandlers: Record<string, EventHandler>;
   requestBody: Record<string, unknown>;
   user: Record<string, unknown>;
+  traceContext?: LangfuseTraceContext;
   tenantId?: string;
   appConfig?: CreateRunAppConfig;
   tokenCounter?: (message: unknown) => number;
@@ -275,10 +330,12 @@ type CreateRunFn = (params: {
 /**
  * App config type
  */
-interface AppConfig {
+interface AppConfig extends AssistantConfig {
   endpoints?: Record<string, unknown>;
   filters?: FiltersConfig;
   langfuse?: Record<string, unknown>;
+  /** Carries `retentionMode`, which keeps forced-temporary runs out of Langfuse. */
+  interfaceConfig?: Record<string, unknown>;
   messageFilter?: MessageFilterConfig;
   [key: string]: unknown;
 }
@@ -293,6 +350,9 @@ function selectCreateRunAppConfig(
     ...(appConfig.endpoints !== undefined && { endpoints: appConfig.endpoints }),
     ...(appConfig.filters !== undefined && { filters: appConfig.filters }),
     ...(appConfig.langfuse !== undefined && { langfuse: appConfig.langfuse }),
+    ...(appConfig.interfaceConfig?.retentionMode !== undefined && {
+      interfaceConfig: { retentionMode: appConfig.interfaceConfig.retentionMode },
+    }),
     ...(appConfig.messageFilter !== undefined && { messageFilter: appConfig.messageFilter }),
   };
 }
@@ -468,6 +528,8 @@ export function validateRequest(body: unknown): ChatCompletionValidationResult {
   }
 
   const request = body as Record<string, unknown>;
+  const includeError = validateChatIncludes(request.include);
+  if (includeError) return { valid: false, error: includeError };
 
   if (!request.model || typeof request.model !== 'string') {
     return { valid: false, error: 'model (agent_id) is required' };
@@ -522,6 +584,13 @@ export function validateRequest(body: unknown): ChatCompletionValidationResult {
   if (request.conversation_id !== undefined && typeof request.conversation_id !== 'string') {
     return { valid: false, error: 'conversation_id must be a string' };
   }
+  if (request.code_environment_mode !== undefined || request.code_workspaces !== undefined) {
+    return {
+      valid: false,
+      error:
+        'code_environment_mode and code_workspaces are not supported by this service because it cannot enforce a persisted conversation decision',
+    };
+  }
 
   if (request.parent_message_id !== undefined && typeof request.parent_message_id !== 'string') {
     return { valid: false, error: 'parent_message_id must be a string' };
@@ -539,9 +608,13 @@ export function buildNonStreamingResponse(
   reasoning: string,
   toolCalls: Map<number, ToolCall>,
   usage: CompletionUsage,
+  /** True when the map contains only accepted client-owned calls, not legacy run-step history. */
+  acceptedToolCallsOnly = false,
+  results?: ServerToolResultFields,
 ): ChatCompletionResponse {
   const toolCallsArray = Array.from(toolCalls.values());
-  const finishReason = toolCallsArray.length > 0 && !text ? 'tool_calls' : 'stop';
+  const finishReason =
+    toolCallsArray.length > 0 && (acceptedToolCallsOnly || !text) ? 'tool_calls' : 'stop';
 
   return {
     id: context.requestId,
@@ -554,6 +627,7 @@ export function buildNonStreamingResponse(
         message: {
           role: 'assistant',
           content: text || null,
+          ...results,
           ...(reasoning && { reasoning }),
           ...(toolCallsArray.length > 0 && { tool_calls: toolCallsArray }),
         },
@@ -582,6 +656,17 @@ export async function createAgentChatCompletion(
   res: ServerResponse,
   deps: ChatCompletionDependencies,
 ): Promise<void> {
+  if (requiresAssistantProtection(deps.appConfig)) {
+    sendErrorResponse(
+      res,
+      400,
+      'Assistant reply protection is not supported on this endpoint.',
+      'invalid_request_error',
+      ErrorTypes.ASSISTANT_OUTPUT_UNSUPPORTED,
+    );
+    return;
+  }
+
   // Validate request
   const validation = validateRequest(req.body);
   if (isChatCompletionValidationFailure(validation)) {
@@ -670,7 +755,31 @@ export async function createAgentChatCompletion(
       agentsConfig != null && typeof agentsConfig === 'object'
         ? ((agentsConfig as { capabilities?: string[] }).capabilities ?? []).includes(capability)
         : undefined;
-    const codeEnvAvailable = capabilityEnabled(AgentCapabilities.execute_code);
+    const capabilityAllowsCodeEnv = capabilityEnabled(AgentCapabilities.execute_code);
+    /** Paired with the role grant when the embedder wires `getRoleByName`;
+     *  `initializeAgent` rebuilds `bash_tool`, `read_file` and the workspace
+     *  file tools from this flag, so a denied role would otherwise keep the
+     *  code environment's file handlers. */
+    const codeEnvAvailable =
+      capabilityAllowsCodeEnv === true && deps.getRoleByName != null
+        ? (await resolveToolRoleGrants({ req, getRoleByName: deps.getRoleByName })).runCode
+        : capabilityAllowsCodeEnv;
+    const capabilityAllowsFileSearch = capabilityEnabled(AgentCapabilities.file_search);
+    /** The same pairing for the other gated tool, read only by the resend-file
+     *  priming inside `initializeAgent`. The grant resolution is memoized on the
+     *  request, so pairing both flags costs one role read. */
+    const fileSearchAvailable =
+      capabilityAllowsFileSearch === true && deps.getRoleByName != null
+        ? (await resolveToolRoleGrants({ req, getRoleByName: deps.getRoleByName })).fileSearch
+        : capabilityAllowsFileSearch;
+    /** Wired whenever the embedder supplies `getRoleByName`, independent of
+     *  `appConfig`: provider-native web search is a model parameter with no
+     *  capability of its own, so the role grant is its only gate. */
+    const { getRoleByName } = deps;
+    const resolveWebSearchGrant =
+      getRoleByName != null
+        ? async () => (await resolveToolRoleGrants({ req, getRoleByName })).webSearch
+        : undefined;
     /** Mirror `codeEnvAvailable` for the stateful-session gate so this route
      *  also carries each agent's trusted stateful endpoint/profile selection
      *  into tool loading and prewarming. */
@@ -691,6 +800,17 @@ export async function createAgentChatCompletion(
     const backgroundToolsAvailable = capabilityEnabled(AgentCapabilities.run_in_background);
     /** Same gate for the injected `intent` label param. */
     const toolIntentsAvailable = capabilityEnabled(AgentCapabilities.tool_intents);
+    const loadTools: InitializeAgentParams['loadTools'] = deps.loadAgentTools
+      ? async (params) => {
+          const result = await deps.loadAgentTools!({
+            req,
+            res,
+            ...params,
+            requestBody: mcpRequestBody,
+          });
+          return result as Awaited<ReturnType<NonNullable<CoreInitializeAgentParams['loadTools']>>>;
+        }
+      : undefined;
 
     // Initialize the agent first to check for disableStreaming
     const initializedAgent = await deps.initializeAgent({
@@ -700,7 +820,7 @@ export async function createAgentChatCompletion(
       conversationId,
       parentMessageId: request.parent_message_id,
       requestBody: mcpRequestBody,
-      loadTools: deps.loadAgentTools,
+      loadTools,
       endpointOption: {
         endpoint: agent.provider,
         model_parameters: agent.model_parameters ?? {},
@@ -708,10 +828,15 @@ export async function createAgentChatCompletion(
       allowedProviders,
       isInitialAgent: true,
       codeEnvAvailable,
+      fileSearchAvailable,
+      resolveWebSearchGrant,
+      resolveLinkedInstructions: deps.resolveLinkedInstructions,
+      recordLinkedPromptUsage: deps.recordLinkedPromptUsage,
       statefulSessionsAvailable,
       allowedStatefulCodeEnvironments,
       backgroundToolsAvailable,
       toolIntentsAvailable,
+      signal: abortController.signal,
     });
 
     const modelBoundAgents = collectReachableAgents([initializedAgent]);
@@ -724,6 +849,7 @@ export async function createAgentChatCompletion(
       );
     }
     assertModelBoundContent({
+      onTraversalFailure: deps.onTraversalFailure,
       filters,
       legacyPii,
       submittedMessages,
@@ -754,20 +880,34 @@ export async function createAgentChatCompletion(
     }
 
     // Create handler config (only used for streaming)
-    const handlerConfig: OpenAIStreamHandlerConfig | null =
+    const handlerConfig: OpenAIStreamWriterConfig | null =
       isStreaming && tracker
         ? {
-            res,
+            writer: res,
             context,
             tracker,
           }
         : null;
 
     // Create event handlers
-    const eventHandlers =
-      isStreaming && handlerConfig
-        ? createOpenAIHandlers(handlerConfig, deps.toolExecuteOptions)
-        : {};
+    const eventHandlers = createOpenAIHandlers(
+      handlerConfig
+        ? { ...handlerConfig, signal: abortController.signal, include: request.include }
+        : {
+            aggregator: aggregator!,
+            include: request.include,
+            signal: abortController.signal,
+          },
+      deps.toolExecuteOptions == null
+        ? undefined
+        : {
+            ...deps.toolExecuteOptions,
+            runSignal: abortController.signal,
+            foregroundRunId: requestId,
+          },
+    );
+
+    const target = tracker ?? aggregator!;
 
     // Convert messages to internal format
     const messages = convertMessages(request.messages);
@@ -786,6 +926,13 @@ export async function createAgentChatCompletion(
        */
       const safeUser: Record<string, unknown> = { ...createSafeUser(reqUser), id: userId };
       const run = await deps.createRun({
+        ...target.toolExecution,
+        sdkModelHost: deps.sdkModelHost,
+        modelCallbacks: createApiModelCallbacks({
+          appConfig: deps.appConfig,
+          onTraversalFailure: deps.onTraversalFailure,
+          resolvedFiles: modelBoundFiles,
+        }),
         agents: [initializedAgent],
         messages,
         runId: requestId,
@@ -793,42 +940,55 @@ export async function createAgentChatCompletion(
         customHandlers: eventHandlers,
         requestBody: mcpRequestBody,
         user: safeUser,
+        traceContext: { endpoint: EModelEndpoint.agents },
         tenantId: typeof reqUser?.tenantId === 'string' ? reqUser.tenantId : undefined,
         appConfig: selectCreateRunAppConfig(deps.appConfig),
       });
 
       if (run) {
-        await run.processStream(
-          { messages },
+        await completeOpenAIToolCalls(
           {
-            runName: 'AgentRun',
-            configurable: {
-              thread_id: conversationId,
-              user_id: userId,
-              user: safeUser,
-              requestBody: mcpRequestBody,
-              /** Same per-agent channel the in-repo controllers thread via
-               *  `loadTools`: without it, the executor's PTC path cannot
-               *  strip host-injected `intent` params from the schemas the
-               *  sandbox bridge advertises on this route. */
-              ...(initializedAgent.intentToolNames?.length
-                ? { intentToolNames: initializedAgent.intentToolNames }
-                : {}),
-            },
-            signal: abortController.signal,
-            streamMode: 'values',
-            version: 'v2',
+            finish: () => target.finishToolCalls?.(),
+            abort: () => target.abortToolCalls?.(),
           },
-          {},
+          () =>
+            run.processStream(
+              { messages },
+              {
+                runName: 'AgentRun',
+                configurable: {
+                  thread_id: conversationId,
+                  user_id: userId,
+                  user: safeUser,
+                  requestBody: mcpRequestBody,
+                  /** Same per-agent channel the in-repo controllers thread via
+                   *  `loadTools`: without it, the executor's PTC path cannot
+                   *  strip host-injected `intent` params from the schemas the
+                   *  sandbox bridge advertises on this route. */
+                  ...(initializedAgent.intentToolNames?.length
+                    ? { intentToolNames: initializedAgent.intentToolNames }
+                    : {}),
+                },
+                recursionLimit: resolveRecursionLimit(
+                  agentsConfig as Partial<TAgentsEndpoint> | undefined,
+                  initializedAgent,
+                ),
+                signal: abortController.signal,
+                streamMode: 'values',
+                version: 'v2',
+              },
+              {},
+            ),
         );
       }
     }
 
     // Finalize response
     if (isStreaming && handlerConfig) {
-      sendFinalChunk(handlerConfig);
+      sendFinalChunk(handlerConfig, 'stop', undefined, true);
       res.end();
     } else if (aggregator) {
+      aggregator.finishToolCalls?.();
       // Build and send non-streaming response
       const usage: CompletionUsage = {
         prompt_tokens: aggregator.usage.promptTokens,
@@ -844,6 +1004,8 @@ export async function createAgentChatCompletion(
         aggregator.getReasoning(),
         aggregator.toolCalls,
         usage,
+        true,
+        aggregator.serverToolResults?.response(),
       );
       res.json(response);
     }

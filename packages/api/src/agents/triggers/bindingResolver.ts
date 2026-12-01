@@ -3,24 +3,46 @@ import type { ConversationMethods, MessageMethods } from '@librechat/data-schema
 import type { AgentTriggerContinuePreparation, AgentTriggerExecutionHostDeps } from './host';
 import type { AgentContinueTriggerEnvelope } from './envelope';
 import type { AgentTriggerDispatchContext } from './dispatch';
+import {
+  EVENT_ACTOR_DETACHED_COMPLETION_SOURCE,
+  EVENT_ACTOR_DETACHED_COMPLETION_TYPE,
+  parseAgentEventActorDetachedCompletion,
+} from './detachedAction';
 import { isAgentEventRetentionActive } from '../eventRetention';
 import { AgentTriggerExecutionError } from './host';
 
 type ContinueResolver = NonNullable<AgentTriggerExecutionHostDeps['prepareContinue']>;
 
+/** What a continuation reads of the conversation's generation before it appends a turn. */
+export interface ContinueGenerationState {
+  status?: string;
+  createdAt?: number;
+  metadata?: { terminalPersistencePending?: boolean };
+}
+
+/**
+ * True while the conversation is not ready for another turn: a generation still running or
+ * waiting on approval, or one that has claimed its terminal status but not yet written its
+ * response, whose reply the history does not hold yet. `ownsTerminalWake` excuses the turn
+ * that pending persistence is waiting to wake.
+ */
+export function generationBusy(
+  active: ContinueGenerationState | null | undefined,
+  ownsTerminalWake = false,
+): boolean {
+  return (
+    active?.status === 'running' ||
+    active?.status === 'requires_action' ||
+    (active?.metadata?.terminalPersistencePending === true && !ownsTerminalWake)
+  );
+}
+
 export interface AgentEventContinueResolverDeps {
   methods: Pick<ConversationMethods, 'getAgentEventBinding' | 'getConvo'> &
     Pick<MessageMethods, 'getMessages'>;
-  getGenerationJob?: (conversationId: string) => Promise<
-    | {
-        status?: string;
-        metadata?: { terminalPersistencePending?: boolean };
-      }
-    | null
-    | undefined
-  >;
-  fallback?: ContinueResolver;
-  enabled?: () => boolean;
+  getGenerationJob?: (
+    conversationId: string,
+  ) => Promise<ContinueGenerationState | null | undefined>;
 }
 
 function invalidBinding(message: string, retryable = false): AgentTriggerExecutionError {
@@ -37,31 +59,15 @@ function invalidBinding(message: string, retryable = false): AgentTriggerExecuti
 export function createAgentEventContinueResolver({
   methods,
   getGenerationJob,
-  fallback,
-  enabled,
 }: AgentEventContinueResolverDeps): ContinueResolver {
   return async (
     envelope: AgentContinueTriggerEnvelope,
-    context: AgentTriggerDispatchContext,
+    _context: AgentTriggerDispatchContext,
   ): Promise<AgentTriggerContinuePreparation | undefined> => {
     const { bindingId, sourceKeyId } = envelope.target;
     if (bindingId == null || sourceKeyId == null) {
-      return fallback?.(envelope, context);
+      return;
     }
-    if (enabled?.() !== true) {
-      throw new AgentTriggerExecutionError(
-        'Event-driven child turns are disabled on this worker.',
-        {
-          mode: 'continue',
-          certainty: 'definite',
-          retryable: true,
-          deferWithoutAttempt: true,
-          code: 'EVENT_BINDING_DISABLED',
-          status: 503,
-        },
-      );
-    }
-
     let binding;
     let latestAssistant;
     try {
@@ -124,11 +130,16 @@ export function createAgentEventContinueResolver({
           true,
         );
       }
-      if (
-        active?.status === 'running' ||
-        active?.status === 'requires_action' ||
-        active?.metadata?.terminalPersistencePending === true
-      ) {
+      const detachedCompletion =
+        envelope.event.type === EVENT_ACTOR_DETACHED_COMPLETION_TYPE &&
+        envelope.event.source.type === 'internal' &&
+        envelope.event.source.id === EVENT_ACTOR_DETACHED_COMPLETION_SOURCE
+          ? parseAgentEventActorDetachedCompletion(envelope.event.payload)
+          : undefined;
+      const ownsTerminalWake =
+        detachedCompletion != null &&
+        active?.createdAt === detachedCompletion.wakeGenerationCreatedAt;
+      if (generationBusy(active, ownsTerminalWake)) {
         throw new AgentTriggerExecutionError('The event actor is still handling an earlier turn.', {
           mode: 'continue',
           certainty: 'definite',

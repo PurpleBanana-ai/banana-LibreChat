@@ -1,20 +1,28 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 
 const mockGetSharedLinkExpiration = jest.fn();
 const mockGrantCreationPermissions = jest.fn();
 const mockUpdateSharedLinkPermissionsExpiration = jest.fn();
+const mockRecordShareLinkRejection = jest.fn();
 const mockSharedLinksAccess = jest.fn((_req, _res, next) => next());
 const mockSharedLinkConfigMiddleware = jest.fn((_req, _res, next) => next());
 let mockShareTenantId;
+const mockHasCapability = jest.fn();
+const mockHasConfigCapability = jest.fn();
+const mockGetSharedLangfuseSessionUrl = jest.fn();
 const mockBuildSharedLinkStartupPayload = jest.fn();
 const mockCanAccessSharedLink = jest.fn((req, _res, next) => {
   req.shareResourceId = 'resource-123';
   req.shareTenantId = mockShareTenantId;
+  req.shareConversationId = 'conversation-owner-123';
+  req.shareOwnerId = 'owner-123';
   next();
 });
 const mockGetAppConfig = jest.fn();
+const mockPrepareResultToolCallPreviews = jest.fn(() => async (result) => result);
+const mockShareIpLimiter = jest.fn((_req, _res, next) => next());
+const mockShareUserLimiter = jest.fn((_req, _res, next) => next());
 const mockParseSharedLinksPageSize = jest.fn(() => 10);
 const mockIsValidSharedLinksCursor = jest.fn(() => true);
 const mockAssertConversationContentAllowed = jest.fn();
@@ -70,6 +78,10 @@ const mockCreateShareContentPreflight = jest.fn((filters, options = {}) => {
 });
 
 jest.mock('@librechat/api', () => ({
+  createSharedFileResolver: jest.requireActual('../../../../packages/api/src/shared-links/files')
+    .createSharedFileResolver,
+  prepareResultToolCallPreviews: (...args) => mockPrepareResultToolCallPreviews(...args),
+  resolveDownloadPath: (file) => file.storageKey || file.filepath,
   assertModelBoundContent: (...args) => mockAssertModelBoundContent(...args),
   assertSharedFileMetadataAllowed: (...args) => mockAssertSharedFileMetadataAllowed(...args),
   createShareContentPreflight: (...args) => mockCreateShareContentPreflight(...args),
@@ -93,52 +105,55 @@ jest.mock('@librechat/api', () => ({
   buildShareFileEtag: (file) =>
     `"share-${file.file_id}-${file.previewRevision ?? 0}-${file.bytes ?? 0}-${file.filepath ?? ''}"`,
   MAX_SHARED_LINK_SEARCH_LENGTH: 256,
+  createSharedLangfuseSessionResolver: jest.fn(
+    () =>
+      (...args) =>
+        mockGetSharedLangfuseSessionUrl(...args),
+  ),
+  recordShareLinkRejection: (...args) => mockRecordShareLinkRejection(...args),
+  traceIdForMessage: (messageId) => `trace-${messageId}`,
   isContentFilterError: jest.fn(
     (error) =>
       error?.code === 'content_filter_block' || error?.code === 'content_filter_uninspectable',
   ),
+  isConversationImportError: jest.fn((error) => error?.name === 'ConversationImportError'),
 }));
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn() },
-  createTempChatExpirationDate: jest.fn(() => new Date('2030-01-01T00:00:00.000Z')),
+  createChatExpirationDate: jest.fn(() => new Date('2030-01-01T00:00:00.000Z')),
   runAsSystem: jest.fn((fn) => fn()),
-  tenantStorage: { run: jest.fn((_ctx, fn) => fn()) },
+  tenantStorage: {
+    getStore: jest.fn(() => ({ requestId: 'request-123' })),
+    run: jest.fn((_ctx, fn) => fn()),
+  },
   SYSTEM_TENANT_ID: '__SYSTEM__',
+  SystemCapabilities: { ACCESS_ADMIN: 'access:admin' },
 }));
 
-jest.mock('librechat-data-provider', () => ({
-  PermissionTypes: {
-    SHARED_LINKS: 'SHARED_LINKS',
-  },
-  Permissions: {
-    CREATE: 'CREATE',
-    SHARE_PUBLIC: 'SHARE_PUBLIC',
-  },
-  RetentionMode: {
-    ALL: 'all',
-    TEMPORARY: 'temporary',
-  },
-  FileSources: {
-    local: 'local',
-    s3: 's3',
-    cloudfront: 'cloudfront',
-    azure_blob: 'azure_blob',
-    firebase: 'firebase',
-    text: 'text',
-  },
-}));
-
-jest.mock('mongoose', () => ({
-  models: {
-    Conversation: {
-      findOne: jest.fn(),
+jest.mock('librechat-data-provider', () => {
+  const RetentionMode = { ALL: 'all', TEMPORARY: 'temporary', EPHEMERAL: 'ephemeral' };
+  return {
+    PermissionTypes: {
+      SHARED_LINKS: 'SHARED_LINKS',
     },
-    SharedLink: {
-      findOne: jest.fn(),
+    Permissions: {
+      CREATE: 'CREATE',
+      SHARE_PUBLIC: 'SHARE_PUBLIC',
     },
-  },
-}));
+    RetentionMode,
+    isAllDataRetention: (mode) => mode === RetentionMode.ALL || mode === RetentionMode.EPHEMERAL,
+    isForcedTemporaryRetention: (mode) => mode === RetentionMode.EPHEMERAL,
+    FileSources: {
+      local: 'local',
+      s3: 's3',
+      cloudfront: 'cloudfront',
+      azure_blob: 'azure_blob',
+      firebase: 'firebase',
+      text: 'text',
+    },
+  };
+});
 
 jest.mock('~/models', () => ({
   getFiles: jest.fn(),
@@ -149,9 +164,17 @@ jest.mock('~/models', () => ({
   deleteSharedLink: jest.fn(),
   getSharedLinks: jest.fn(),
   getSharedLink: jest.fn(),
+  findOwnedSharedLink: jest.fn(),
+  findShareConversationRetention: jest.fn(),
   getSharedLinkFile: jest.fn(),
   backfillSharedLinkFiles: jest.fn(),
+  getMessages: jest.fn(),
   getRoleByName: jest.fn(),
+}));
+
+jest.mock('~/server/middleware/roles/capabilities', () => ({
+  hasCapability: (...args) => mockHasCapability(...args),
+  hasConfigCapability: (...args) => mockHasConfigCapability(...args),
 }));
 
 const mockGetStrategyFunctions = jest.fn();
@@ -182,6 +205,10 @@ jest.mock('~/server/middleware/limiters', () => ({
     forkIpLimiter: (_req, _res, next) => next(),
     forkUserLimiter: (_req, _res, next) => next(),
   }),
+  createShareLimiters: () => ({
+    shareIpLimiter: (req, res, next) => mockShareIpLimiter(req, res, next),
+    shareUserLimiter: (req, res, next) => mockShareUserLimiter(req, res, next),
+  }),
 }));
 
 jest.mock('~/server/utils/import/fork', () => ({
@@ -193,7 +220,7 @@ jest.mock('~/server/utils/import/importBatchBuilder', () => ({
 
 const { Readable } = require('stream');
 const { RetentionMode } = require('librechat-data-provider');
-const { createTempChatExpirationDate, logger } = require('@librechat/data-schemas');
+const { createChatExpirationDate, logger } = require('@librechat/data-schemas');
 const {
   deleteSharedLinkWithCleanup,
   isFileSnapshotEnabled,
@@ -205,6 +232,8 @@ const {
   getSharedMessages,
   createSharedLink,
   updateSharedLink,
+  findOwnedSharedLink,
+  findShareConversationRetention,
   getSharedLinks,
   getSharedLinkFile,
   backfillSharedLinkFiles,
@@ -224,15 +253,12 @@ const contentFilters = {
   },
 };
 
-const lean = (value) => ({
-  lean: jest.fn().mockResolvedValue(value),
-});
-
 const buildApp = ({
   retentionMode = RetentionMode.TEMPORARY,
   user = { id: 'user-123' },
   filters,
   messageFilter,
+  langfuse,
 } = {}) => {
   const app = express();
   app.use(express.json());
@@ -242,6 +268,7 @@ const buildApp = ({
       interfaceConfig: { retentionMode },
       ...(filters == null ? {} : { filters }),
       ...(messageFilter == null ? {} : { messageFilter }),
+      ...(langfuse == null ? {} : { langfuse }),
     };
     next();
   });
@@ -278,6 +305,9 @@ describe('share routes', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockShareTenantId = undefined;
+    mockHasCapability.mockResolvedValue(false);
+    mockHasConfigCapability.mockResolvedValue(false);
+    mockGetSharedLangfuseSessionUrl.mockResolvedValue(null);
     mockGetAppConfig.mockResolvedValue({
       interfaceConfig: {
         privacyPolicy: { externalUrl: 'https://example.com/privacy' },
@@ -342,6 +372,15 @@ describe('share routes', () => {
     expect(mockGetAppConfig).toHaveBeenCalledWith({ baseOnly: true });
   });
 
+  it('rate limits shared message retrieval by IP and by user', async () => {
+    mockSharedMessagesResult({ shareId: 'share-123', messages: [] });
+
+    await request(buildApp()).get('/api/share/share-123').expect(200);
+
+    expect(mockShareIpLimiter).toHaveBeenCalledTimes(1);
+    expect(mockShareUserLimiter).toHaveBeenCalledTimes(1);
+  });
+
   it('prevents successful shared message responses from being cached', async () => {
     mockSharedMessagesResult({ shareId: 'share-123', messages: [] });
 
@@ -351,6 +390,88 @@ describe('share routes', () => {
     expect(response.headers['cache-control']).toBe('private, no-store');
     expect(mockAssertConversationContentAllowed).not.toHaveBeenCalled();
     expect(mockAssertSharedFileMetadataAllowed).not.toHaveBeenCalled();
+  });
+
+  it('includes the source conversation session for an admin in the share tenant', async () => {
+    mockShareTenantId = 'tenant-abc';
+    mockGetSharedLangfuseSessionUrl.mockResolvedValue(
+      'https://cloud.langfuse.com/project/project-1/sessions/conversation-owner-123',
+    );
+    mockSharedMessagesResult({ shareId: 'share-123', messages: [] });
+    const langfuse = { enabled: true, destination: 'eu', projectId: 'project-1' };
+
+    const response = await request(
+      buildApp({
+        user: { id: 'admin-123', role: 'ADMIN', tenantId: 'tenant-abc' },
+        langfuse,
+      }),
+    ).get('/api/share/share-123');
+
+    expect(response.status).toBe(200);
+    expect(response.body.langfuseSessionUrl).toBe(
+      'https://cloud.langfuse.com/project/project-1/sessions/conversation-owner-123',
+    );
+    expect(mockGetSharedLangfuseSessionUrl).toHaveBeenCalledWith({
+      viewer: expect.objectContaining({ id: 'admin-123', tenantId: 'tenant-abc' }),
+      shareTenantId: 'tenant-abc',
+      shareConversationId: 'conversation-owner-123',
+      shareOwnerId: 'owner-123',
+      config: langfuse,
+    });
+  });
+
+  it('omits the session link when the shared-session resolver denies access', async () => {
+    mockShareTenantId = 'tenant-abc';
+    mockSharedMessagesResult({ shareId: 'share-123', messages: [] });
+
+    const response = await request(
+      buildApp({ user: { id: 'user-123', role: 'USER', tenantId: 'tenant-abc' } }),
+    ).get('/api/share/share-123');
+
+    expect(response.status).toBe(200);
+    expect(response.body).not.toHaveProperty('langfuseSessionUrl');
+  });
+
+  it('serves the shared chat when session-link resolution fails', async () => {
+    mockShareTenantId = 'tenant-abc';
+    mockGetSharedLangfuseSessionUrl.mockRejectedValue(new Error('Langfuse lookup failed'));
+    mockSharedMessagesResult({ shareId: 'share-123', messages: [] });
+
+    const response = await request(
+      buildApp({ user: { id: 'admin-123', role: 'ADMIN', tenantId: 'tenant-abc' } }),
+    ).get('/api/share/share-123');
+
+    expect(response.status).toBe(200);
+    expect(response.body).not.toHaveProperty('langfuseSessionUrl');
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[share] Failed to resolve Langfuse session link:',
+      expect.any(Error),
+    );
+  });
+
+  it('resolves the session link while loading the shared snapshot', async () => {
+    let resolveShare;
+    let markShareStarted;
+    const shareStarted = new Promise((resolve) => {
+      markShareStarted = resolve;
+    });
+    const pendingShare = new Promise((resolve) => {
+      resolveShare = resolve;
+    });
+    getSharedMessages.mockImplementationOnce(() => {
+      markShareStarted();
+      return pendingShare;
+    });
+    mockGetSharedLangfuseSessionUrl.mockResolvedValue(null);
+
+    const responsePromise = request(buildApp())
+      .get('/api/share/share-123')
+      .then((response) => response);
+    await shareStarted;
+
+    expect(mockGetSharedLangfuseSessionUrl).toHaveBeenCalledTimes(1);
+    resolveShare({ shareId: 'share-123', messages: [] });
+    await expect(responsePromise).resolves.toMatchObject({ status: 200 });
   });
 
   it('normalizes shared-link list parameters without double-decoding search text', async () => {
@@ -663,17 +784,14 @@ describe('share routes', () => {
       }),
       expect.objectContaining({
         getConvo: expect.any(Function),
-        createExpirationDate: createTempChatExpirationDate,
+        createExpirationDate: createChatExpirationDate,
         logger,
       }),
     );
     const [, dependencies] = mockGetSharedLinkExpiration.mock.calls[0];
-    mongoose.models.Conversation.findOne.mockReturnValue(lean({ expiredAt: activeExpiration }));
+    findShareConversationRetention.mockResolvedValue({ expiredAt: activeExpiration });
     await dependencies.getConvo('user-123', 'convo-123');
-    expect(mongoose.models.Conversation.findOne).toHaveBeenCalledWith(
-      { conversationId: 'convo-123', user: 'user-123' },
-      'isTemporary expiredAt',
-    );
+    expect(findShareConversationRetention).toHaveBeenCalledWith('user-123', 'convo-123');
     expect(createSharedLink).toHaveBeenCalledWith(
       'user-123',
       'convo-123',
@@ -728,7 +846,31 @@ describe('share routes', () => {
     const response = await request(buildApp()).post('/api/share/convo-123').send({});
 
     expect(response.status).toBe(409);
-    expect(response.body).toEqual({ message: 'Share already exists' });
+    expect(response.body).toEqual({ message: 'Share already exists', code: 'SHARE_EXISTS' });
+  });
+
+  it.each([
+    ['TARGET_MESSAGE_NOT_FOUND', 'Target message not found', 'trace-msg-123'],
+    ['NO_MESSAGES', 'No messages to share', 'trace-msg-123'],
+  ])('returns and records the %s create rejection', async (code, message, traceId) => {
+    mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
+    createSharedLink.mockRejectedValue(Object.assign(new Error(message), { code }));
+
+    const response = await request(buildApp())
+      .post('/api/share/convo-123')
+      .send({ targetMessageId: 'msg-123' });
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({ message, code });
+    expect(mockRecordShareLinkRejection).toHaveBeenCalledWith('create', code);
+    expect(logger.warn).toHaveBeenCalledWith('[share] Shared link publication rejected', {
+      event: 'share_link_rejected',
+      operation: 'create',
+      code,
+      request_id: 'request-123',
+      trace_id: traceId,
+    });
+    expect(logger.error).not.toHaveBeenCalledWith('Error creating shared link:', expect.anything());
   });
 
   it('returns a raw-free 400 when the exact create snapshot fails policy preflight', async () => {
@@ -913,9 +1055,7 @@ describe('share routes', () => {
   });
 
   it('passes the snapshotFiles opt-out through on update', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     mockUpdatedShare({ _id: 'link-456', shareId: 'share-456' });
 
@@ -944,9 +1084,7 @@ describe('share routes', () => {
       },
     });
     const messages = [{ files: [{ file_id: 'file_PRIVATE-SENTINEL' }] }];
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     mockAssertConversationContentAllowed.mockImplementationOnce(() => {
       throw error;
@@ -1004,19 +1142,14 @@ describe('share routes', () => {
   });
 
   it('expires updated shares for retained non-temporary conversations', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     mockUpdatedShare({ _id: 'link-456', shareId: 'share-456' });
 
     const response = await request(buildApp()).patch('/api/share/share-123');
 
     expect(response.status).toBe(200);
-    expect(mongoose.models.SharedLink.findOne).toHaveBeenCalledWith(
-      { shareId: 'share-123', user: 'user-123' },
-      'conversationId',
-    );
+    expect(findOwnedSharedLink).toHaveBeenCalledWith('user-123', 'share-123');
     expect(mockGetSharedLinkExpiration).toHaveBeenCalledTimes(1);
     expect(mockGetSharedLinkExpiration).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1025,7 +1158,7 @@ describe('share routes', () => {
       }),
       expect.objectContaining({
         getConvo: expect.any(Function),
-        createExpirationDate: createTempChatExpirationDate,
+        createExpirationDate: createChatExpirationDate,
         logger,
       }),
     );
@@ -1045,9 +1178,7 @@ describe('share routes', () => {
   });
 
   it('does not re-publish content when re-scoping the grants fails', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     mockUpdateSharedLinkPermissionsExpiration.mockRejectedValueOnce(new Error('acl down'));
     mockUpdatedShare({ _id: 'link-456', shareId: 'share-456' });
@@ -1061,9 +1192,7 @@ describe('share routes', () => {
   });
 
   it('rejects updated shares when the retained conversation expired', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(expiredExpiration);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456' });
 
@@ -1074,9 +1203,7 @@ describe('share routes', () => {
   });
 
   it('rejects updated shares for expired conversations in all retention mode', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(expiredExpiration);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456' });
 
@@ -1085,17 +1212,12 @@ describe('share routes', () => {
     );
 
     expect(response.status).toBe(404);
-    expect(mongoose.models.SharedLink.findOne).toHaveBeenCalledWith(
-      { shareId: 'share-123', user: 'user-123' },
-      'conversationId',
-    );
+    expect(findOwnedSharedLink).toHaveBeenCalledWith('user-123', 'share-123');
     expect(updateSharedLink).not.toHaveBeenCalled();
   });
 
   it('clears updated share expiration when the conversation is no longer retained', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(null);
     mockUpdatedShare({ _id: 'link-456', shareId: 'share-456' });
 
@@ -1127,9 +1249,7 @@ describe('share routes', () => {
   });
 
   it('preserves updated share expiration when the conversation cannot be found', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(undefined);
     mockUpdatedShare({ shareId: 'share-456' });
 
@@ -1150,9 +1270,7 @@ describe('share routes', () => {
 
   it('clears updated share expiration when creating a new expiration throws', async () => {
     const error = new Error('bad config');
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockImplementationOnce(async (_input, dependencies) => {
       dependencies.logger.error('[getSharedLinkExpiration] Error creating expiration date:', error);
       return null;
@@ -1179,9 +1297,7 @@ describe('share routes', () => {
   });
 
   it('updates share target message while applying retention expiration', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(
-      lean({ _id: 'link-456', conversationId: 'convo-123' }),
-    );
+    findOwnedSharedLink.mockResolvedValue({ _id: 'link-456', conversationId: 'convo-123' });
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     mockUpdatedShare({ shareId: 'share-456', targetMessageId: 'msg-456' });
 
@@ -1220,7 +1336,7 @@ describe('share routes', () => {
   });
 
   it('maps a missing-share update domain error to not found', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean(null));
+    findOwnedSharedLink.mockResolvedValue(null);
     updateSharedLink.mockRejectedValue(
       Object.assign(new Error('Share not found'), { code: 'SHARE_NOT_FOUND' }),
     );
@@ -1228,7 +1344,35 @@ describe('share routes', () => {
     const response = await request(buildApp()).patch('/api/share/share-123').send({});
 
     expect(response.status).toBe(404);
-    expect(response.body).toEqual({ message: 'Share not found' });
+    expect(response.body).toEqual({ message: 'Share not found', code: 'SHARE_NOT_FOUND' });
+  });
+
+  it('returns and records a missing-tail update rejection', async () => {
+    findOwnedSharedLink.mockResolvedValue({ conversationId: 'convo-123' });
+    mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
+    updateSharedLink.mockRejectedValue(
+      Object.assign(new Error('Target message not found'), {
+        code: 'TARGET_MESSAGE_NOT_FOUND',
+      }),
+    );
+
+    const response = await request(buildApp())
+      .patch('/api/share/share-123')
+      .send({ targetMessageId: 'msg-123' });
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({
+      message: 'Target message not found',
+      code: 'TARGET_MESSAGE_NOT_FOUND',
+    });
+    expect(mockRecordShareLinkRejection).toHaveBeenCalledWith('update', 'TARGET_MESSAGE_NOT_FOUND');
+    expect(logger.warn).toHaveBeenCalledWith('[share] Shared link publication rejected', {
+      event: 'share_link_rejected',
+      operation: 'update',
+      code: 'TARGET_MESSAGE_NOT_FOUND',
+      request_id: 'request-123',
+      trace_id: 'trace-msg-123',
+    });
   });
 
   it('allows deleting existing shares without CREATE permission gate', async () => {
@@ -1265,7 +1409,14 @@ describe('share fork route', () => {
     forkSharedConversation.mockResolvedValue(forkResult);
 
     const response = await request(
-      buildApp({ user: { id: 'user-123', role: 'USER', tenantId: 'tenant-viewer' } }),
+      buildApp({
+        user: {
+          id: 'user-123',
+          role: 'USER',
+          tenantId: 'tenant-viewer',
+          idOnTheSource: 'viewer-source-id',
+        },
+      }),
     )
       .post('/api/share/share-123/fork')
       .send({ targetMessageIndex: 3, shareRevision: '2026-01-01T00:00:00.000Z' });
@@ -1277,6 +1428,7 @@ describe('share fork route', () => {
       shareResourceId: 'resource-123',
       requestUserId: 'user-123',
       userRole: 'USER',
+      idOnTheSource: 'viewer-source-id',
       userTenantId: 'tenant-viewer',
       targetMessageIndex: 3,
       shareRevision: '2026-01-01T00:00:00.000Z',
@@ -1322,6 +1474,33 @@ describe('share fork route', () => {
     });
   });
 
+  it("shapes a cross-tenant fork with the recipient's preview bounds, not the owner's", async () => {
+    const forkResult = { conversation: { conversationId: 'convo-456' }, messages: [{ id: 'm' }] };
+    const previewed = { ...forkResult, messages: [{ id: 'previewed' }] };
+    const previewResult = jest.fn().mockResolvedValue(previewed);
+    mockPrepareResultToolCallPreviews.mockImplementationOnce((req, deps) => {
+      expect(req.user).toMatchObject({ id: 'viewer', tenantId: 'tenant-viewer' });
+      expect(req.config).toEqual({ owner: true });
+      deps.getAppConfig({ userId: req.user.id, tenantId: req.user.tenantId });
+      return previewResult;
+    });
+    forkSharedConversation.mockResolvedValue(forkResult);
+    mockShareTenantId = 'tenant-owner';
+    mockSharedLinkConfigMiddleware.mockImplementationOnce((req, _res, next) => {
+      req.config = { owner: true };
+      next();
+    });
+
+    const response = await request(
+      buildApp({ user: { id: 'viewer', role: 'USER', tenantId: 'tenant-viewer' } }),
+    ).post('/api/share/share-123/fork?toolPreviews=1');
+
+    expect(response.status).toBe(201);
+    expect(response.body).toEqual(previewed);
+    expect(previewResult).toHaveBeenCalledWith(forkResult);
+    expect(mockGetAppConfig).toHaveBeenCalledWith({ userId: 'viewer', tenantId: 'tenant-viewer' });
+  });
+
   it('forces snapshotFiles=false into the fork when the file snapshot kill switch is active', async () => {
     isFileSnapshotKillSwitchActive.mockReturnValueOnce(true);
     forkSharedConversation.mockResolvedValue({
@@ -1352,6 +1531,23 @@ describe('share fork route', () => {
     expect(response.status).toBe(500);
   });
 
+  it('returns an actionable client error when a cloned record is oversized', async () => {
+    const message = 'Each imported conversation or message must be at most 16711680 bytes';
+    const error = Object.assign(new Error(message), {
+      name: 'ConversationImportError',
+      code: 'invalid_request',
+      statusCode: 413,
+      body: { error: 'invalid_request', message },
+    });
+    forkSharedConversation.mockRejectedValue(error);
+
+    const response = await request(buildApp()).post('/api/share/share-123/fork');
+
+    expect(response.status).toBe(413);
+    expect(response.body).toEqual(error.body);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
   it('answers 409 when the viewer forks a payload the owner has republished', async () => {
     const conflict = new Error('Shared link was updated');
     conflict.code = 'SHARE_REVISION_MISMATCH';
@@ -1362,7 +1558,10 @@ describe('share fork route', () => {
       .send({ targetMessageIndex: 3, shareRevision: '2026-01-01T00:00:00.000Z' });
 
     expect(response.status).toBe(409);
-    expect(response.body).toEqual({ message: 'Shared link was updated' });
+    expect(response.body).toEqual({
+      message: 'Shared link was updated',
+      code: 'SHARE_REVISION_MISMATCH',
+    });
   });
 });
 
@@ -1681,6 +1880,7 @@ describe('share-scoped file routes', () => {
     getSharedLinkFile.mockResolvedValue({
       file: { file_id: 'file-1', source: 'local' },
       hasSnapshots: true,
+      owner: 'share-owner',
     });
     getFiles.mockResolvedValue([{ status: 'ready', text: 'extracted text', textFormat: 'text' }]);
 
@@ -1693,7 +1893,7 @@ describe('share-scoped file routes', () => {
       text: 'extracted text',
       textFormat: 'text',
     });
-    expect(getFiles).toHaveBeenCalledWith({ file_id: 'file-1' }, null, {});
+    expect(getFiles).toHaveBeenCalledWith({ file_id: 'file-1', user: 'share-owner' }, null, {});
   });
 
   it('404s for a file not in the snapshot without rebuilding it', async () => {

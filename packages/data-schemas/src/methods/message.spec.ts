@@ -1,8 +1,14 @@
 import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { Constants, RetentionMode } from 'librechat-data-provider';
-import type { IMessage } from '..';
+import {
+  backgroundResultMetadata,
+  Constants,
+  RetentionMode,
+  Tools,
+  MCP_APP_MIME_TYPE,
+} from 'librechat-data-provider';
+import type { AppConfig, IMessage } from '..';
 import {
   createMessageMethods,
   CLIENT_MESSAGE_SELECT,
@@ -11,6 +17,7 @@ import {
   SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT,
 } from './message';
 import { tenantStorage, runAsSystem } from '~/config/tenantContext';
+import { MAX_MCP_APP_MESSAGE_BSON_BYTES } from './appSnapshots';
 import { createModels } from '../models';
 import logger from '~/config/winston';
 
@@ -37,9 +44,6 @@ let updateMessage: ReturnType<typeof createMessageMethods>['updateMessage'];
 let updateToolCallResult: ReturnType<typeof createMessageMethods>['updateToolCallResult'];
 let deleteMessages: ReturnType<typeof createMessageMethods>['deleteMessages'];
 let bulkSaveMessages: ReturnType<typeof createMessageMethods>['bulkSaveMessages'];
-let updateMessageText: ReturnType<typeof createMessageMethods>['updateMessageText'];
-let deleteMessagesSince: ReturnType<typeof createMessageMethods>['deleteMessagesSince'];
-let recordMessage: ReturnType<typeof createMessageMethods>['recordMessage'];
 let claimSubagentTaskResult: ReturnType<typeof createMessageMethods>['claimSubagentTaskResult'];
 let recordSubagentTaskControlReceipt: ReturnType<
   typeof createMessageMethods
@@ -53,6 +57,23 @@ let getSubagentTaskControlReplay: ReturnType<
 let releaseSubagentTaskResultClaim: ReturnType<
   typeof createMessageMethods
 >['releaseSubagentTaskResultClaim'];
+let claimBackgroundToolResults: ReturnType<
+  typeof createMessageMethods
+>['claimBackgroundToolResults'];
+let releaseBackgroundToolResultClaims: ReturnType<
+  typeof createMessageMethods
+>['releaseBackgroundToolResultClaims'];
+
+function rejectUpdateArrays(beforeUpdate?: () => Promise<void>) {
+  const originalFindOneAndUpdate = Message.collection.findOneAndUpdate.bind(Message.collection);
+  return jest.spyOn(Message.collection, 'findOneAndUpdate').mockImplementation(async (...args) => {
+    if (Array.isArray(args[1])) {
+      throw new Error('Compatibility guard rejected an update array');
+    }
+    await beforeUpdate?.();
+    return originalFindOneAndUpdate(...args);
+  });
+}
 
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create();
@@ -71,29 +92,59 @@ beforeAll(async () => {
   updateToolCallResult = methods.updateToolCallResult;
   deleteMessages = methods.deleteMessages;
   bulkSaveMessages = methods.bulkSaveMessages;
-  updateMessageText = methods.updateMessageText;
-  deleteMessagesSince = methods.deleteMessagesSince;
-  recordMessage = methods.recordMessage;
   claimSubagentTaskResult = methods.claimSubagentTaskResult;
   recordSubagentTaskControlReceipt = methods.recordSubagentTaskControlReceipt;
   getSubagentTaskControlReceipt = methods.getSubagentTaskControlReceipt;
   getSubagentTaskControlReplay = methods.getSubagentTaskControlReplay;
   releaseSubagentTaskResultClaim = methods.releaseSubagentTaskResultClaim;
+  claimBackgroundToolResults = methods.claimBackgroundToolResults;
+  releaseBackgroundToolResultClaims = methods.releaseBackgroundToolResultClaims;
 
   await mongoose.connect(mongoUri);
+  await Message.createIndexes();
 });
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongoServer.stop();
+  await mongoServer?.stop();
 });
 
 describe('Message Operations', () => {
+  it('admits only one concurrent artifact edit and returns its revision @scenario:atomic', async () => {
+    const ctx = { userId: 'writer' };
+    const params = { messageId: uuidv4(), conversationId: uuidv4(), text: 'A' };
+    const row = await saveMessage(ctx, params);
+    const edit = { index: 0, revision: 0, version: row?.__v ?? null };
+    const saves = await Promise.all(
+      ['B', 'C'].map((text) =>
+        saveMessage(
+          ctx,
+          { ...params, text, userSubmittedPaths: ['/text'] },
+          { artifactEdit: edit },
+        ),
+      ),
+    );
+    expect(saves.filter(Boolean)).toHaveLength(1);
+    expect(saves).toContain(null);
+    const [stored] = await getMessages(
+      { user: ctx.userId, messageId: params.messageId },
+      CLIENT_MESSAGE_SELECT,
+    );
+    expect(stored.artifactRevisions).toEqual({ 0: 1 });
+    expect(stored.text).toBe(saves.find(Boolean)?.text);
+  });
+
+  it('constructs message methods before the host registers models', () => {
+    const unregistered = new mongoose.Mongoose();
+    expect(unregistered.models.Message).toBeUndefined();
+    expect(() => createMessageMethods(unregistered as unknown as typeof mongoose)).not.toThrow();
+  });
+
   let mockCtx: {
     userId: string;
     isTemporary?: boolean;
     expiredAt?: Date;
-    interfaceConfig?: { temporaryChatRetention?: number; retentionMode?: RetentionMode };
+    interfaceConfig?: AppConfig['interfaceConfig'];
   };
   let mockMessageData: Partial<IMessage> = {
     messageId: 'msg123',
@@ -124,7 +175,457 @@ describe('Message Operations', () => {
     };
   });
 
+  describe('stopped compaction response', () => {
+    it.each(['before write', 'after write', 'never'])(
+      'saves a response only with its anchor when deletion occurs %s @scenario:abort-anchor',
+      async (timing) => {
+        const parentMessageId = 'anchor';
+        await saveMessage(mockCtx, { ...mockMessageData, messageId: parentMessageId });
+        const removeAnchor = () => Message.deleteOne({ messageId: parentMessageId }).exec();
+        if (timing === 'before write') await removeAnchor();
+        const write = Message.collection.findOneAndUpdate.bind(Message.collection);
+        const spy = jest
+          .spyOn(Message.collection, 'findOneAndUpdate')
+          .mockImplementationOnce(async (...args) => {
+            const result = await write(...args);
+            if (timing === 'after write') await removeAnchor();
+            return result;
+          });
+        try {
+          const response = await saveMessage(
+            mockCtx,
+            { ...mockMessageData, parentMessageId },
+            { requireParent: true },
+          );
+          expect(Boolean(response)).toBe(timing === 'never');
+          expect(await Message.countDocuments({ messageId: mockMessageData.messageId })).toBe(
+            timing === 'never' ? 1 : 0,
+          );
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+  });
+
+  const appAttachment = (i: number, bytes: number, toolCallId = 'call_bg') => ({
+    type: Tools.ui_resources,
+    file_id: `app-${i}`,
+    toolCallId,
+    [Tools.ui_resources]: [
+      {
+        uri: `ui://app/${i}`,
+        mimeType: MCP_APP_MIME_TYPE,
+        serverName: 'server',
+        serverBinding: 'authenticated-binding',
+        resourceId: `resource-${i}`,
+        toolName: 'show_app',
+        content: [{ type: 'text', text: 'canonical' }],
+        text: 'x'.repeat(bytes),
+      },
+    ],
+  });
+
+  describe('App admission across writers', () => {
+    it('rebudgets aggregate sub-megabyte blocks on content-only saves', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 11 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const content = Array.from({ length: 10 }, () => ({
+        type: 'text',
+        text: 'x'.repeat(700_000),
+      }));
+      await saveMessage(mockCtx, { ...mockMessageData, content, attachments: undefined });
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(row?.content).toEqual(content);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it('rebudgets every sub-megabyte settle without a new attachment', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: Array.from({ length: 8 }, (_, i) => ({
+          type: 'tool_call',
+          tool_call: { id: `call-${i}`, output: 'pending' },
+        })),
+        attachments: Array.from({ length: 11 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      for (let i = 0; i < 8; i++) {
+        expect(
+          (
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: mockMessageData.conversationId as string,
+              toolCallId: `call-${i}`,
+              output: 'x'.repeat(900_000),
+            })
+          ).matched,
+        ).toBe(true);
+        const row = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+          MAX_MCP_APP_MESSAGE_BSON_BYTES,
+        );
+        expect(row?.attachments).toHaveLength(11);
+      }
+    }, 60000);
+
+    it('never propagates caller tenantId through a budget callback or provenance save', async () => {
+      await tenantStorage.run({ tenantId: 'real-tenant' }, async () => {
+        const result = await saveMessage(mockCtx, {
+          ...mockMessageData,
+          tenantId: 'evil-tenant',
+          userSubmittedPaths: ['/text'],
+          attachments: [appAttachment(0, 4096)] as unknown as IMessage['attachments'],
+        });
+        expect(result?.tenantId).toBe('real-tenant');
+      });
+      const row = await runAsSystem(() => Message.findOne({ messageId: 'msg123' }).lean());
+      expect(row?.tenantId).toBe('real-tenant');
+      expect(row?.attachments).toHaveLength(1);
+    });
+
+    it('preserves omitted attachments from the retried row, not a stale preliminary read', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [{ type: 'tool_call', tool_call: { id: 'call_bg', output: 'pending' } }],
+        attachments: [appAttachment(0, 4096)] as unknown as IMessage['attachments'],
+      });
+      const original = Message.findOneAndUpdate.bind(Message);
+      let inject = true;
+      const spy = jest.spyOn(Message, 'findOneAndUpdate').mockImplementation((...args) => {
+        const query = original(...args);
+        const execute = query.exec.bind(query);
+        query.exec = async () => {
+          if (inject && (args[0] as Record<string, unknown>)?.__v != null) {
+            inject = false;
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: mockMessageData.conversationId as string,
+              toolCallId: 'call_bg',
+              attachments: [appAttachment(1, 4096)],
+            });
+          }
+          return execute();
+        };
+        return query;
+      });
+      try {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          text: 'x'.repeat(1024 * 1024 + 1),
+          attachments: undefined,
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(inject).toBe(false);
+      expect(row?.attachments?.map((x) => (x as { file_id: string }).file_id).sort()).toEqual([
+        'app-0',
+        'app-1',
+      ]);
+    });
+
+    it('treats undefined private fields as omissions exactly as MongoDB does', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      const subagentTranscript = {
+        taskId: 'private',
+        mode: 'append',
+        messagesJson: 'p'.repeat(5 * 1024 * 1024),
+      };
+      await Message.updateOne({ messageId: 'msg123' }, { $set: { subagentTranscript } });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        subagentTranscript: undefined,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const row = await Message.findOne({ messageId: 'msg123' })
+        .select('+subagentTranscript')
+        .lean();
+      expect(row?.subagentTranscript).toEqual(subagentTranscript);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it.each([
+      ['part agent wins', 'mine', 'other', true],
+      ['different part agent wins', 'other', 'mine', false],
+      ['nested agent fallback', undefined, 'other', false],
+      ['legacy wildcard', undefined, undefined, true],
+    ])('sizes only parts actually updated: %s', async (_name, partAgent, callAgent, matches) => {
+      const content = [
+        { type: 'tool_call', agentId: 'mine', tool_call: { id: 'call_bg', output: 'pending' } },
+        {
+          type: 'tool_call',
+          ...(partAgent != null && { agentId: partAgent }),
+          tool_call: { id: 'call_bg', agentId: callAgent, output: 'p'.repeat(850_000) },
+        },
+      ];
+      let configReads = 0;
+      const methods = createMessageMethods(mongoose, {
+        getMCPAppMessageBudget: async () => {
+          configReads++;
+          return 1024 * 1024;
+        },
+      });
+      await methods.saveMessage(mockCtx, {
+        ...mockMessageData,
+        content,
+        attachments: [appAttachment(0, 150_000)] as unknown as IMessage['attachments'],
+      });
+      const result = await methods.updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        agentId: 'mine',
+        output: 'x'.repeat(300_000),
+      });
+      expect(result.matched).toBe(true);
+      const row = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(row?.content?.[1]).toMatchObject({
+        tool_call: { output: matches ? 'x'.repeat(300_000) : 'p'.repeat(850_000) },
+      });
+      const ui = (row?.attachments?.[0] as { ui_resources: Array<{ text?: string }> } | undefined)
+        ?.ui_resources;
+      if (matches) expect(ui?.[0].text).toBeDefined();
+      else expect(ui).toBeUndefined(); // Canonical-only may exceed the App target, never the storage ceiling.
+      expect(configReads).toBeGreaterThan(0);
+    });
+
+    it.each(['edit', 'bulk'] as const)(
+      'applies the same configurable limit through the %s writer',
+      async (writer) => {
+        const methods = createMessageMethods(mongoose, {
+          getMCPAppMessageBudget: async () => 150_000,
+        });
+        const base = {
+          ...mockMessageData,
+          attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
+        };
+        await methods.saveMessage(mockCtx, base);
+        const text = 'result'.repeat(15_000);
+        if (writer === 'edit')
+          await methods.updateMessage('user123', { messageId: 'msg123', text });
+        if (writer === 'bulk')
+          await methods.bulkSaveMessages([{ ...mockMessageData, user: 'user123', text }]);
+        const row = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(row?.text).toBe(text);
+        expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(150_000);
+        expect(
+          (row?.attachments?.[0] as { ui_resources: Array<{ text?: string }> }).ui_resources[0]
+            .text,
+        ).toBeUndefined();
+      },
+    );
+
+    it('preserves bulk import counts and timestamps across ordinary and App-bearing rows', async () => {
+      const methods = createMessageMethods(mongoose, {
+        getMCPAppMessageBudget: async () => 80_000,
+      });
+      const createdAt = new Date('2020-01-01T00:00:00Z');
+      const messages = [
+        { ...mockMessageData, messageId: 'normal', createdAt },
+        {
+          ...mockMessageData,
+          messageId: 'app',
+          createdAt,
+          attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
+        },
+      ];
+      const created = await methods.bulkSaveMessages(messages, true);
+      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 0 });
+      const modified = await methods.bulkSaveMessages(messages, true);
+      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 2, matchedCount: 2 });
+      const row = await Message.findOne({ messageId: 'app' }).lean();
+      expect(row?.createdAt).toEqual(createdAt);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(80_000);
+    });
+
+    it('keeps newer-producer fields in the whole BSON estimate without dropping them', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      await Message.collection.updateOne(
+        { messageId: 'msg123' },
+        { $set: { futurePayload: 'x'.repeat(5 * 1024 * 1024) } },
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const row = await Message.collection.findOne({ messageId: 'msg123' });
+      expect(row?.futurePayload.length).toBe(5 * 1024 * 1024);
+      expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+    }, 60000);
+
+    it('does not resolve App configuration or read a full row on ordinary saves', async () => {
+      const getMCPAppMessageBudget = jest.fn();
+      const methods = createMessageMethods(mongoose, { getMCPAppMessageBudget });
+      const read = jest.spyOn(Message, 'findOne');
+      try {
+        await methods.saveMessage(mockCtx, mockMessageData);
+        await methods.saveMessage(mockCtx, { ...mockMessageData, text: 'updated' });
+        expect(read).not.toHaveBeenCalled();
+        expect(getMCPAppMessageBudget).not.toHaveBeenCalled();
+      } finally {
+        read.mockRestore();
+      }
+    });
+  });
+
   describe('saveMessage', () => {
+    it('bounds aggregate App BSON without changing canonical output, even on a later full save', async () => {
+      const content = [{ type: 'text', text: 'canonical message' }];
+      const attachments = Array.from({ length: 17 }, (_, i) =>
+        appAttachment(i, 1024 * 1024 - 2048),
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content,
+          attachments: attachments as unknown as IMessage['attachments'],
+        });
+        const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+        expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+          MAX_MCP_APP_MESSAGE_BSON_BYTES,
+        );
+        const apps =
+          stored?.attachments?.flatMap(
+            (attachment) =>
+              (
+                attachment as {
+                  [Tools.ui_resources]: Array<{ text?: string; serverBinding?: string }>;
+                }
+              )[Tools.ui_resources],
+          ) ?? [];
+        expect(apps).toHaveLength(17);
+        expect(apps.some((app) => app.text === undefined)).toBe(true);
+        expect(apps.every((app) => app.serverBinding === 'authenticated-binding')).toBe(true);
+        expect(stored?.content).toEqual(content);
+      }
+    }, 60000);
+
+    it('re-budgets retained Apps when a later save omits attachments and grows canonical text', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 3 }, (_, i) =>
+          appAttachment(i, 3 * 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const text = 'model answer '.repeat(420_000);
+      await saveMessage(mockCtx, { ...mockMessageData, text, attachments: undefined });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(stored?.text).toBe(text);
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.attachments).toHaveLength(3);
+      expect(
+        stored?.attachments?.some((attachment) =>
+          (attachment as { [Tools.ui_resources]: Array<{ text?: string }> })[
+            Tools.ui_resources
+          ].some((resource) => resource.text === undefined),
+        ),
+      ).toBe(true);
+    }, 60000);
+
+    it('omits only oversized bound Apps, never legacy UI or canonical message text', async () => {
+      const original = appAttachment(1, 4 * 1024 * 1024);
+      const legacy = { uri: 'ui://legacy', mimeType: 'text/html', text: '<p>legacy</p>' };
+      const canonical = 'ordinary output '.repeat(420_000);
+      const attachment = {
+        ...original,
+        [Tools.ui_resources]: [
+          { ...original[Tools.ui_resources][0], content: [{ type: 'text', text: canonical }] },
+          legacy,
+        ],
+      };
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        text: canonical,
+        attachments: [
+          attachment,
+          { file_id: 'ordinary-file' },
+        ] as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.text).toBe(canonical);
+      expect(stored?.attachments).toEqual([
+        expect.objectContaining({ [Tools.ui_resources]: [legacy] }),
+        { file_id: 'ordinary-file' },
+      ]);
+    }, 60000);
+
+    it('accounts for server-private message fields that the chat projection omits', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      await Message.updateOne(
+        { messageId: 'msg123' },
+        {
+          $set: {
+            subagentTranscript: {
+              taskId: 'private-task',
+              mode: 'append',
+              messagesJson: 'p'.repeat(4 * 1024 * 1024),
+            },
+          },
+        },
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          appAttachment(i, 1024 * 1024 - 2048),
+        ) as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' })
+        .select('+subagentTranscript')
+        .lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      const apps =
+        stored?.attachments?.flatMap(
+          (item) =>
+            (item as { [Tools.ui_resources]: Array<{ text?: string }> })[Tools.ui_resources],
+        ) ?? [];
+      expect(apps).toHaveLength(9);
+      expect(apps.some((item) => item.text === undefined)).toBe(true);
+    }, 60000);
+
+    it('applies the same App budget when merging user-submitted provenance', async () => {
+      const attachments = Array.from({ length: 17 }, (_, i) =>
+        appAttachment(i, 1024 * 1024 - 2048),
+      );
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [{ type: 'steer', text: 'user-authored' }],
+        attachments: attachments as unknown as IMessage['attachments'],
+      });
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.content?.[0]).toMatchObject({ type: 'steer', text: 'user-authored' });
+      expect(stored?.userSubmittedPaths).toContain('/content/0');
+    }, 60000);
+
     it('should save a message for an authenticated user', async () => {
       const result = await saveMessage(mockCtx, mockMessageData);
 
@@ -137,6 +638,156 @@ describe('Message Operations', () => {
       expect(savedMessage).toBeTruthy();
       expect(savedMessage?.text).toBe('Hello, world!');
       expect(savedMessage?.isUserSubmitted).toBeUndefined();
+    });
+
+    it('round-trips context usage metadata without narrowing tool fields or unknown data', async () => {
+      const contextUsage = {
+        runId: 'run-context-rich',
+        breakdown: {
+          messageTokens: 120,
+          toolMessageTokens: 18,
+          toolMessageTokenCounts: { search: 11, read_file: 4 },
+          sdkExtension: {
+            providerOnly: true,
+            nested: { invocationOverhead: 3, labels: ['retained'] },
+          },
+        },
+        sdkExtension: {
+          source: 'retained-snapshot-field',
+          nested: { calibration: { mode: 'provider' } },
+        },
+      };
+      const knownZero = {
+        ...contextUsage,
+        breakdown: {
+          ...contextUsage.breakdown,
+          toolMessageTokens: 0,
+          toolMessageTokenCounts: { search: 0 },
+        },
+      };
+      const {
+        toolMessageTokens: _missingToolMessageTokens,
+        toolMessageTokenCounts: _missingToolMessageTokenCounts,
+        ...missingBreakdown
+      } = contextUsage.breakdown;
+      const missing = { ...contextUsage, breakdown: missingBreakdown };
+
+      await Promise.all([
+        saveMessage(mockCtx, {
+          ...mockMessageData,
+          messageId: 'msg-context-rich',
+          metadata: { contextUsage },
+        }),
+        saveMessage(mockCtx, {
+          ...mockMessageData,
+          messageId: 'msg-context-zero',
+          metadata: { contextUsage: knownZero },
+        }),
+        saveMessage(mockCtx, {
+          ...mockMessageData,
+          messageId: 'msg-context-missing',
+          metadata: { contextUsage: missing },
+        }),
+      ]);
+
+      const persisted = await Message.find({
+        user: 'user123',
+        messageId: { $in: ['msg-context-rich', 'msg-context-zero', 'msg-context-missing'] },
+      }).lean();
+      const byId = new Map(persisted.map((message) => [message.messageId, message]));
+
+      expect(byId.get('msg-context-rich')?.metadata?.contextUsage).toEqual(contextUsage);
+      expect(byId.get('msg-context-zero')?.metadata?.contextUsage).toEqual(knownZero);
+      expect(byId.get('msg-context-missing')?.metadata?.contextUsage).toEqual(missing);
+
+      const zeroBreakdown = (
+        byId.get('msg-context-zero')?.metadata?.contextUsage as typeof knownZero
+      ).breakdown;
+      expect(zeroBreakdown.toolMessageTokens).toBe(0);
+      expect(Object.prototype.hasOwnProperty.call(zeroBreakdown, 'toolMessageTokens')).toBe(true);
+
+      const missingBreakdownRecord = (
+        byId.get('msg-context-missing')?.metadata?.contextUsage as typeof missing
+      ).breakdown;
+      expect(
+        Object.prototype.hasOwnProperty.call(missingBreakdownRecord, 'toolMessageTokens'),
+      ).toBe(false);
+      expect(missingBreakdownRecord.sdkExtension).toEqual(contextUsage.breakdown.sdkExtension);
+      expect(
+        (byId.get('msg-context-rich')?.metadata?.contextUsage as typeof contextUsage).sdkExtension
+          .nested,
+      ).toEqual({ calibration: { mode: 'provider' } });
+    });
+
+    it('unsets a previously stored context meta in the same update as the terminal save', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        contextMeta: {
+          calibrationRatio: 1.2,
+          encoding: 'claude',
+          fading: { v: 1, budgetTokens: 50_000, masked: true },
+        },
+      });
+      const partial = await Message.findOne({ messageId: 'msg123', user: 'user123' });
+      expect(partial?.contextMeta?.fading?.budgetTokens).toBe(50_000);
+
+      const findOneAndUpdate = jest.spyOn(Message, 'findOneAndUpdate');
+      const updateOne = jest.spyOn(Message, 'updateOne');
+      try {
+        const result = await saveMessage(mockCtx, {
+          ...mockMessageData,
+          text: 'Completed',
+          contextMeta: null,
+        });
+
+        expect(result?.contextMeta).toBeUndefined();
+        expect(result?.text).toBe('Completed');
+        expect(findOneAndUpdate).toHaveBeenCalledTimes(1);
+        expect(findOneAndUpdate).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ $unset: expect.objectContaining({ contextMeta: 1 }) }),
+          expect.anything(),
+        );
+        expect(updateOne).not.toHaveBeenCalled();
+      } finally {
+        findOneAndUpdate.mockRestore();
+        updateOne.mockRestore();
+      }
+      const completed = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      expect(completed).not.toHaveProperty('contextMeta');
+      expect(completed?.text).toBe('Completed');
+    });
+
+    it('unsets a stored context meta atomically through the provenance merge as well', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        contextMeta: { calibrationRatio: 1.2, encoding: 'claude' },
+      });
+
+      const findOneAndUpdate = jest.spyOn(Message, 'findOneAndUpdate');
+      try {
+        const result = await saveMessage(mockCtx, {
+          ...mockMessageData,
+          isCreatedByUser: false,
+          isUserSubmitted: true,
+          userSubmittedPaths: ['/content/0/text'],
+          contextMeta: null,
+        });
+
+        expect(result?.contextMeta).toBeUndefined();
+        expect(result?.userSubmittedPaths).toEqual(['/content/0/text']);
+        expect(findOneAndUpdate).toHaveBeenCalledTimes(1);
+        expect(findOneAndUpdate).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ $unset: expect.objectContaining({ contextMeta: 1 }) }),
+          expect.anything(),
+        );
+      } finally {
+        findOneAndUpdate.mockRestore();
+      }
+      const completed = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      expect(completed).not.toHaveProperty('contextMeta');
+      expect(completed?.isUserSubmitted).toBe(true);
     });
 
     it('should persist optional user-submitted provenance independently of message role', async () => {
@@ -262,6 +913,47 @@ describe('Message Operations', () => {
       expect(result?.userSubmittedPaths).toHaveLength(2);
     });
 
+    it('saves provenance when update arrays are rejected at the collection boundary', async () => {
+      const findOneAndUpdate = rejectUpdateArrays();
+
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        isCreatedByUser: false,
+        userSubmittedPaths: ['/text'],
+      });
+
+      expect(findOneAndUpdate).toHaveBeenCalledTimes(1);
+      const update = findOneAndUpdate.mock.calls[0][1];
+      expect(update).toEqual(expect.objectContaining({ $set: expect.any(Object) }));
+    });
+
+    it('merges provenance from concurrent first saves', async () => {
+      await Message.syncIndexes();
+
+      await Promise.all([
+        saveMessage(mockCtx, {
+          ...mockMessageData,
+          isCreatedByUser: false,
+          text: 'First writer',
+          userSubmittedPaths: ['/text'],
+        }),
+        saveMessage(mockCtx, {
+          ...mockMessageData,
+          isCreatedByUser: false,
+          content: [{ type: 'text', text: 'Second writer' }],
+          userSubmittedPaths: ['/content/0/text'],
+        }),
+      ]);
+
+      const savedMessages = await Message.find({ messageId: 'msg123', user: 'user123' }).lean();
+      expect(savedMessages).toHaveLength(1);
+      const [savedMessage] = savedMessages;
+      expect(savedMessage?.userSubmittedPaths).toEqual(
+        expect.arrayContaining(['/text', '/content/0/text']),
+      );
+      expect(savedMessage?.userSubmittedPaths).toHaveLength(2);
+    });
+
     it('persists dollar-prefixed message values literally while merging provenance', async () => {
       const created = await saveMessage(mockCtx, {
         ...mockMessageData,
@@ -361,31 +1053,9 @@ describe('Message Operations', () => {
     });
   });
 
-  describe('recordMessage', () => {
-    it('stamps native model output without overriding explicit provenance', async () => {
-      const conversationId = uuidv4();
-      const modelOutput = await recordMessage({
-        user: 'user123',
-        messageId: 'record-model-output',
-        conversationId,
-        isCreatedByUser: false,
-      });
-      expect(modelOutput?.isUserSubmitted).toBe(false);
-
-      const explicitlySubmitted = await recordMessage({
-        user: 'user123',
-        messageId: 'record-user-submitted',
-        conversationId,
-        isCreatedByUser: false,
-        isUserSubmitted: true,
-      });
-      expect(explicitlySubmitted?.isUserSubmitted).toBe(true);
-    });
-  });
-
   it('preserves unknown provenance when message savers update legacy assistant rows', async () => {
     const conversationId = uuidv4();
-    const messageIds = ['legacy-save', 'legacy-bulk', 'legacy-record'];
+    const messageIds = ['legacy-save', 'legacy-bulk'];
     await Message.collection.insertMany(
       messageIds.map((messageId) => ({
         user: 'user123',
@@ -411,33 +1081,11 @@ describe('Message Operations', () => {
         text: 'Updated assistant output',
       },
     ]);
-    await recordMessage({
-      user: 'user123',
-      messageId: 'legacy-record',
-      conversationId,
-      isCreatedByUser: false,
-      text: 'Updated assistant output',
-    });
-
     const rows = await Message.find({ messageId: { $in: messageIds } }).lean();
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     for (const row of rows) {
       expect(row).not.toHaveProperty('isUserSubmitted');
     }
-  });
-
-  describe('updateMessageText', () => {
-    it('should update message text for the authenticated user', async () => {
-      // First save a message
-      await saveMessage(mockCtx, mockMessageData);
-
-      // Then update it
-      await updateMessageText(mockCtx.userId, { messageId: 'msg123', text: 'Updated text' });
-
-      // Verify the update
-      const updatedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
-      expect(updatedMessage?.text).toBe('Updated text');
-    });
   });
 
   describe('updateMessage', () => {
@@ -487,6 +1135,42 @@ describe('Message Operations', () => {
         expect.arrayContaining(['/text', '/content/0/text']),
       );
       expect(updatedMessage?.userSubmittedPaths).toHaveLength(2);
+    });
+
+    it('retries a stale provenance snapshot without dropping either writer', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        isCreatedByUser: false,
+        content: [{ type: 'text', text: 'Model content' }],
+      });
+
+      let injectedConcurrentWrite = false;
+      const findOneAndUpdate = rejectUpdateArrays(async () => {
+        if (injectedConcurrentWrite) {
+          return;
+        }
+        injectedConcurrentWrite = true;
+        await Message.collection.updateOne(
+          { messageId: 'msg123', user: 'user123' },
+          { $set: { userSubmittedPaths: ['/content/0/text'] } },
+        );
+      });
+
+      await updateMessage(mockCtx.userId, {
+        messageId: 'msg123',
+        text: 'Human-edited text',
+        userSubmittedPaths: ['/text'],
+      });
+
+      const updatedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      expect(findOneAndUpdate).toHaveBeenCalledTimes(2);
+      expect(updatedMessage?.userSubmittedPaths).toEqual(
+        expect.arrayContaining(['/content/0/text', '/text']),
+      );
+      expect(updatedMessage?.userSubmittedPaths).toHaveLength(2);
+      for (const [, update] of findOneAndUpdate.mock.calls) {
+        expect(update).toEqual(expect.objectContaining({ $set: expect.any(Object) }));
+      }
     });
 
     it('atomically caps repeated provenance unions and promotes overflow to whole-message provenance', async () => {
@@ -554,6 +1238,7 @@ describe('Message Operations', () => {
         ...mockMessageData,
         langfuseSampled: true,
         langfuseDestinationIds: ['destination-1'],
+        langfuseRunId: 'run-1',
       });
 
       const result = await updateMessage(mockCtx.userId, {
@@ -563,6 +1248,44 @@ describe('Message Operations', () => {
 
       expect(result?.langfuseSampled).toBe(true);
       expect(result?.langfuseDestinationIds).toEqual(['destination-1']);
+      expect(result?.langfuseRunId).toBe('run-1');
+    });
+
+    it('returns the temporary flag with feedback updates', async () => {
+      await saveMessage({ ...mockCtx, isTemporary: true }, mockMessageData);
+
+      const result = await updateMessage(mockCtx.userId, {
+        messageId: 'msg123',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+
+      expect(result?.isTemporary).toBe(true);
+    });
+
+    it('reads a legacy deadline-only row as temporary with feedback updates', async () => {
+      const expiredAt = new Date(Date.now() + 60 * 60 * 1000);
+      await Message.collection.insertMany([
+        { ...mockMessageData, user: mockCtx.userId, expiredAt },
+        {
+          ...mockMessageData,
+          messageId: 'msg-permanent',
+          user: mockCtx.userId,
+          isTemporary: false,
+          expiredAt,
+        },
+      ]);
+
+      const legacy = await updateMessage(mockCtx.userId, {
+        messageId: 'msg123',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+      const permanent = await updateMessage(mockCtx.userId, {
+        messageId: 'msg-permanent',
+        feedback: { rating: 'thumbsDown', tag: undefined },
+      });
+
+      expect(legacy?.isTemporary).toBe(true);
+      expect(permanent?.isTemporary).toBe(false);
     });
 
     it('should throw an error if message is not found', async () => {
@@ -573,6 +1296,67 @@ describe('Message Operations', () => {
   });
 
   describe('updateToolCallResult', () => {
+    it('preserves a large canonical background result by downgrading existing App HTML', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_bg', name: 'show_app', output: 'pending' } },
+        ],
+        attachments: Array.from({ length: 3 }, (_, i) =>
+          appAttachment(i, 3 * 1024 * 1024),
+        ) as unknown as IMessage['attachments'],
+      });
+      const largeOutput = 'result '.repeat(700_000);
+      const patched = await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        output: largeOutput,
+      });
+      expect(patched.matched).toBe(true);
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.content?.[0]).toMatchObject({ tool_call: { output: largeOutput } });
+      expect(
+        stored?.attachments?.some((attachment) =>
+          (attachment as { [Tools.ui_resources]: Array<{ text?: string }> })[
+            Tools.ui_resources
+          ].some((resource) => resource.text === undefined),
+        ),
+      ).toBe(true);
+    }, 60000);
+
+    it('serializes concurrent App attachment settlements under the shared BSON budget', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_bg', name: 'show_app', output: 'pending' } },
+        ],
+      });
+      const patch = (i: number) =>
+        updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: mockMessageData.conversationId as string,
+          toolCallId: 'call_bg',
+          output: 'canonical result',
+          attachments: [appAttachment(i, 3 * 1024 * 1024)],
+        });
+      const settled = await Promise.all(Array.from({ length: 5 }, (_, i) => patch(i)));
+      expect(settled.every((item) => item.matched)).toBe(true);
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean();
+      expect(mongoose.mongo.BSON.calculateObjectSize(stored!)).toBeLessThanOrEqual(
+        MAX_MCP_APP_MESSAGE_BSON_BYTES,
+      );
+      expect(stored?.attachments).toHaveLength(5);
+      expect(stored?.content?.[0]).toMatchObject({ tool_call: { output: 'canonical result' } });
+      await patch(0);
+      expect((await Message.findOne({ messageId: 'msg123' }).lean())?.attachments).toHaveLength(5);
+    }, 60000);
+
     const toolCallContent = () => [
       { type: 'text', text: 'intro' },
       {
@@ -612,6 +1396,410 @@ describe('Message Operations', () => {
       expect(content[1].tool_call?.output).toBe('stdout:\nhello');
       expect(content[2].tool_call?.output).toBe('untouched');
       expect(saved?.attachments).toEqual([{ file_id: 'f1', toolCallId: 'call_bg' }]);
+    });
+
+    describe('a step id the persisted part lost', () => {
+      const conversationId = () => mockMessageData.conversationId as string;
+      const partOutputs = async () => {
+        const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+        return (
+          saved?.content as Array<{ tool_call?: { id: string; stepId?: string; output?: string } }>
+        )
+          .filter((part) => part.tool_call != null)
+          .map((part) => [
+            part.tool_call?.id,
+            part.tool_call?.stepId ?? null,
+            part.tool_call?.output,
+          ]);
+      };
+
+      it('patches the one part a resumed turn saved without its step id', async () => {
+        await saveMessage(mockCtx, { ...mockMessageData, content: toolCallContent() });
+
+        const result = await updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_bg',
+          stepId: 'step_before_pause',
+          output: 'stdout:\nfinished during the pause',
+          attachments: [{ file_id: 'report', toolCallId: 'call_bg' }],
+        });
+
+        expect(result).toEqual({ matched: true, unfinished: false });
+        expect(await partOutputs()).toEqual([
+          ['call_bg', null, 'stdout:\nfinished during the pause'],
+          ['call_other', null, 'untouched'],
+        ]);
+        const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+        expect(saved?.attachments).toEqual([{ file_id: 'report', toolCallId: 'call_bg' }]);
+      });
+
+      it('still prefers the part whose step id matches exactly', async () => {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content: [
+            {
+              type: 'tool_call',
+              tool_call: { id: 'call_0', name: 'execute_code', output: 'stepless' },
+            },
+            {
+              type: 'tool_call',
+              tool_call: { id: 'call_0', name: 'execute_code', stepId: 'step_b', output: 'handle' },
+            },
+          ],
+        });
+
+        await updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_0',
+          stepId: 'step_b',
+          output: 'settled',
+        });
+
+        expect(await partOutputs()).toEqual([
+          ['call_0', null, 'stepless'],
+          ['call_0', 'step_b', 'settled'],
+        ]);
+      });
+
+      it.each([
+        { file_id: 'shared-file' },
+        { filepath: '/api/files/code/download/session/shared-file' },
+      ])('preserves sibling step attachments when merging %j', async (fileKey) => {
+        const siblingAttachment = {
+          ...fileKey,
+          toolCallId: 'call_bg',
+          agentId: 'agent-a',
+          stepId: 'step_b',
+        };
+        const attachment = { ...siblingAttachment, stepId: 'step_a' };
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content: [
+            ...toolCallContent(),
+            {
+              type: 'tool_call',
+              agentId: 'agent-a',
+              tool_call: { id: 'call_bg', stepId: 'step_b', output: 'sibling' },
+            },
+          ],
+          attachments: [siblingAttachment],
+        });
+        const patch = {
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_bg',
+          agentId: 'agent-a',
+          stepId: 'step_a',
+          output: 'settled',
+          attachments: [attachment],
+        };
+
+        expect(await updateToolCallResult(patch)).toEqual({ matched: true, unfinished: false });
+        expect(await updateToolCallResult(patch)).toEqual({ matched: true, unfinished: false });
+
+        const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+        expect(saved?.attachments).toEqual([siblingAttachment, attachment]);
+        expect((await partOutputs())[2]).toEqual(['call_bg', 'step_b', 'sibling']);
+      });
+
+      it('retries the exact part after attachment contention without patching its stepless sibling', async () => {
+        const stepless = {
+          type: 'tool_call',
+          agentId: 'agent-a',
+          tool_call: { id: 'call_bg', output: 'stepless' },
+        };
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content: [
+            stepless,
+            {
+              type: 'tool_call',
+              agentId: 'agent-a',
+              tool_call: { id: 'call_bg', stepId: 'step_b', output: 'handle' },
+            },
+          ],
+          attachments: [],
+        });
+        const patch = {
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_bg',
+          stepId: 'step_b',
+          agentId: 'agent-a',
+          output: 'settled',
+          attachments: [{ file_id: 'result', toolCallId: 'call_bg', stepId: 'step_b' }],
+          backgroundTask: {
+            taskId: 'task-b',
+            toolName: 'execute_code',
+            status: 'completed' as const,
+            settledAt: new Date(),
+            resultClaim: {
+              kind: 'manual' as const,
+              claimId: 'poll-b',
+              claimedAt: new Date(),
+            },
+          },
+        };
+        const original = Message.collection.findOneAndUpdate.bind(Message.collection);
+        let collisions = 0;
+        const spy = jest
+          .spyOn(Message.collection, 'findOneAndUpdate')
+          .mockImplementation(async (...args) => {
+            if (Object.prototype.hasOwnProperty.call(args[0], 'attachments') && collisions < 8) {
+              collisions += 1;
+              await Message.updateOne(
+                { messageId: 'msg123', user: 'user123' },
+                { $push: { attachments: { file_id: `concurrent-${collisions}` } } },
+              );
+            }
+            return original(...args);
+          });
+        try {
+          expect(await updateToolCallResult(patch)).toEqual({ matched: false, unfinished: false });
+          expect(collisions).toBe(8);
+          const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+          expect(saved?.content?.[0]).toEqual(stepless);
+          expect(saved?.attachments).toHaveLength(8);
+        } finally {
+          spy.mockRestore();
+        }
+
+        expect(await updateToolCallResult(patch)).toEqual({ matched: true, unfinished: false });
+        const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+        expect(saved?.content?.[0]).toEqual(stepless);
+        expect(saved?.content?.[1]).toMatchObject({
+          tool_call: { output: 'settled', backgroundTask: patch.backgroundTask },
+        });
+        expect(saved?.attachments).toHaveLength(9);
+      });
+
+      describe.each([false, true])('fallback with attachments: %s', (withAttachments) => {
+        it.each(['exact', 'ambiguous', 'unfinished', 'claimed'])(
+          'leaves a concurrent %s change intact and retryable',
+          async (change) => {
+            await saveMessage(mockCtx, { ...mockMessageData, content: toolCallContent() });
+            const claim = { kind: 'manual', claimId: 'concurrent-poll', claimedAt: new Date() };
+            const original = Message.collection.findOneAndUpdate.bind(Message.collection);
+            let raced = false;
+            let concurrentContent: IMessage['content'];
+            const spy = jest
+              .spyOn(Message.collection, 'findOneAndUpdate')
+              .mockImplementation(async (...args) => {
+                if (
+                  !raced &&
+                  (Array.isArray(args[0].content) ||
+                    args[0].content?.$elemMatch?.['tool_call.stepId'] === null)
+                ) {
+                  raced = true;
+                  const filter = { messageId: 'msg123', user: 'user123' };
+                  if (change === 'unfinished') {
+                    await Message.updateOne(filter, { $set: { unfinished: true } });
+                  } else if (change === 'claimed') {
+                    await Message.updateOne(filter, {
+                      $set: { 'content.1.tool_call.backgroundTask.resultClaim': claim },
+                    });
+                  } else {
+                    await Message.updateOne(filter, {
+                      $push: {
+                        content: {
+                          type: 'tool_call',
+                          tool_call: {
+                            id: 'call_bg',
+                            output: 'concurrent',
+                            ...(change === 'exact' ? { stepId: 'step_a' } : {}),
+                          },
+                        },
+                      },
+                    });
+                  }
+                  concurrentContent = (
+                    await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean()
+                  )?.content;
+                }
+                return original(...args);
+              });
+            try {
+              const result = await updateToolCallResult({
+                userId: 'user123',
+                messageId: 'msg123',
+                conversationId: conversationId(),
+                toolCallId: 'call_bg',
+                stepId: 'step_a',
+                output: 'settled',
+                ...(withAttachments
+                  ? { attachments: [{ file_id: 'result', toolCallId: 'call_bg' }] }
+                  : {}),
+                backgroundTask: {
+                  taskId: 'task-a',
+                  toolName: 'execute_code',
+                  status: 'completed',
+                  settledAt: new Date(),
+                  resultClaim: { kind: 'wakeup', claimId: 'wakeup-a', claimedAt: new Date() },
+                },
+              });
+              expect(raced).toBe(true);
+              expect(result).toEqual({ matched: false, unfinished: false });
+              const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+              expect(saved?.content).toEqual(concurrentContent);
+              expect(saved?.attachments ?? []).toEqual([]);
+            } finally {
+              spy.mockRestore();
+            }
+          },
+        );
+      });
+
+      it.each([undefined, null, { kind: 'manual', claimId: 'existing', claimedAt: new Date() }])(
+        'atomically settles a fallback while preserving claim ownership: %j',
+        async (resultClaim) => {
+          await saveMessage(mockCtx, {
+            ...mockMessageData,
+            content: [
+              {
+                type: 'tool_call',
+                tool_call: {
+                  id: 'call_bg',
+                  stepId: null,
+                  output: 'handle',
+                  backgroundTask: { resultClaim },
+                },
+              },
+            ],
+          });
+          const backgroundTask = {
+            taskId: 'task-a',
+            toolName: 'execute_code',
+            status: 'completed' as const,
+            settledAt: new Date(),
+            resultClaim: { kind: 'wakeup' as const, claimId: 'new', claimedAt: new Date() },
+          };
+          expect(
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: conversationId(),
+              toolCallId: 'call_bg',
+              stepId: 'step_a',
+              output: 'settled',
+              backgroundTask,
+            }),
+          ).toEqual({ matched: true, unfinished: false });
+          const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+          expect(saved?.content?.[0]).toMatchObject({
+            tool_call: {
+              stepId: null,
+              output: 'settled',
+              backgroundTask: {
+                ...backgroundTask,
+                resultClaim: resultClaim ?? backgroundTask.resultClaim,
+              },
+            },
+          });
+        },
+      );
+
+      it.each([
+        { partAgent: 'agent-a', callAgent: 'agent-b', matched: true },
+        { partAgent: 'agent-b', callAgent: 'agent-a', matched: false },
+        { partAgent: null, callAgent: 'agent-a', matched: true },
+        { partAgent: null, callAgent: 'agent-b', matched: false },
+        { partAgent: null, callAgent: null, matched: true },
+      ])(
+        'keeps agent ownership when falling back: %j',
+        async ({ partAgent, callAgent, matched }) => {
+          await saveMessage(mockCtx, {
+            ...mockMessageData,
+            content: [
+              {
+                type: 'tool_call',
+                agentId: partAgent,
+                tool_call: { id: 'call_bg', agentId: callAgent, stepId: null, output: 'handle' },
+              },
+              {
+                type: 'tool_call',
+                agentId: 'agent-b',
+                tool_call: { id: 'call_bg', stepId: 'step_a', output: 'sibling' },
+              },
+            ],
+          });
+          expect(
+            await updateToolCallResult({
+              userId: 'user123',
+              messageId: 'msg123',
+              conversationId: conversationId(),
+              toolCallId: 'call_bg',
+              agentId: 'agent-a',
+              stepId: 'step_a',
+              output: 'settled',
+            }),
+          ).toEqual({ matched, unfinished: false });
+          expect(await partOutputs()).toEqual([
+            ['call_bg', null, matched ? 'settled' : 'handle'],
+            ['call_bg', 'step_a', 'sibling'],
+          ]);
+        },
+      );
+
+      it('does not guess on a row the turn is still writing', async () => {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          unfinished: true,
+          content: toolCallContent(),
+        });
+
+        const result = await updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_bg',
+          stepId: 'step_not_saved_yet',
+          output: 'settled',
+        });
+
+        expect(result).toEqual({ matched: false, unfinished: false });
+        expect((await partOutputs())[0]).toEqual([
+          'call_bg',
+          null,
+          '{"background_task_id":"task-1"}',
+        ]);
+      });
+
+      it('leaves an ambiguous repeated call id unmatched rather than guessing', async () => {
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content: [
+            {
+              type: 'tool_call',
+              tool_call: { id: 'call_0', name: 'execute_code', output: 'first' },
+            },
+            {
+              type: 'tool_call',
+              tool_call: { id: 'call_0', name: 'execute_code', output: 'second' },
+            },
+          ],
+        });
+
+        const result = await updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: conversationId(),
+          toolCallId: 'call_0',
+          stepId: 'step_lost',
+          output: 'settled',
+        });
+
+        expect(result).toEqual({ matched: false, unfinished: false });
+        expect(await partOutputs()).toEqual([
+          ['call_0', null, 'first'],
+          ['call_0', null, 'second'],
+        ]);
+      });
     });
 
     it('appends to existing attachments instead of replacing them', async () => {
@@ -730,6 +1918,76 @@ describe('Message Operations', () => {
       expect(content[1].tool_call?.output).toBe('stdout-b');
     });
 
+    it('patches only the matching run step when one agent repeats a provider id', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            agentId: 'agent_a',
+            tool_call: { id: 'call_0', stepId: 'step-1', name: 'slow_tool', output: 'handle-1' },
+          },
+          {
+            type: 'tool_call',
+            agentId: 'agent_a',
+            tool_call: { id: 'call_0', stepId: 'step-2', name: 'slow_tool', output: 'handle-2' },
+          },
+        ],
+      });
+
+      const result = await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_0',
+        stepId: 'step-2',
+        agentId: 'agent_a',
+        output: 'terminal-2',
+        backgroundTask: {
+          taskId: 'task-2',
+          toolName: 'slow_tool',
+          status: 'completed',
+          settledAt: new Date(),
+        },
+      });
+      expect(result).toEqual({ matched: true, unfinished: false });
+
+      const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      const content = saved?.content as Array<{
+        tool_call?: { output?: string; backgroundTask?: { taskId?: string } };
+      }>;
+      expect(content[0].tool_call).toMatchObject({ output: 'handle-1' });
+      expect(content[0].tool_call?.backgroundTask).toBeUndefined();
+      expect(content[1].tool_call).toMatchObject({
+        output: 'terminal-2',
+        backgroundTask: { taskId: 'task-2' },
+      });
+    });
+
+    it('reports no match when the targeted tool-call part is absent', async () => {
+      /** The call was saved under a different, stamped step: a real mismatch, not
+       * a part that lost its step id. */
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: toolCallContent().map((part) =>
+          part.tool_call?.id === 'call_bg'
+            ? { ...part, tool_call: { ...part.tool_call, stepId: 'other-step' } }
+            : part,
+        ),
+      });
+
+      await expect(
+        updateToolCallResult({
+          userId: 'user123',
+          messageId: 'msg123',
+          conversationId: mockMessageData.conversationId as string,
+          toolCallId: 'call_bg',
+          stepId: 'missing-step',
+          output: 'must not persist',
+        }),
+      ).resolves.toEqual({ matched: false, unfinished: false });
+    });
+
     it('flags unfinished partial rows so callers keep re-applying until finalize', async () => {
       await saveMessage(mockCtx, {
         ...mockMessageData,
@@ -747,6 +2005,1018 @@ describe('Message Operations', () => {
       /** The patch still lands (idempotent), but the finalize save will
        *  overwrite this partial row with in-memory content. */
       expect(result).toEqual({ matched: true, unfinished: true });
+    });
+
+    it('persists a terminal background receipt without replacing its existing claim', async () => {
+      const content = toolCallContent();
+      (content[1].tool_call as Record<string, unknown>).backgroundTask = {
+        version: 1,
+        taskId: 'task-1',
+        toolName: 'execute_code',
+        status: 'completed',
+        settledAt: new Date('2026-08-30T12:00:00Z'),
+        resultClaim: {
+          kind: 'manual',
+          claimId: 'manual-1',
+          claimedAt: new Date('2026-08-30T12:00:01Z'),
+        },
+      };
+      await saveMessage(mockCtx, { ...mockMessageData, content });
+
+      await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        output: 'terminal output',
+        backgroundTask: {
+          taskId: 'task-1',
+          toolName: 'execute_code',
+          status: 'completed',
+          settledAt: new Date('2026-08-30T12:00:02Z'),
+          resultClaim: {
+            kind: 'wakeup',
+            claimId: 'wakeup-1',
+            claimedAt: new Date('2026-08-30T12:00:02Z'),
+          },
+        },
+      });
+
+      const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      const task = (
+        saved?.content?.[1] as {
+          tool_call?: { backgroundTask?: Record<string, unknown> };
+        }
+      ).tool_call?.backgroundTask;
+      expect(task).toMatchObject({
+        version: 1,
+        taskId: 'task-1',
+        status: 'completed',
+        resultClaim: { kind: 'manual', claimId: 'manual-1' },
+      });
+    });
+
+    it('stamps a supplied claim only on a part that carries none', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: toolCallContent() });
+
+      await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        backgroundTask: {
+          taskId: 'task-1',
+          toolName: 'execute_code',
+          status: 'completed',
+          settledAt: new Date('2026-08-30T12:00:02Z'),
+          resultClaim: {
+            kind: 'wakeup',
+            claimId: 'wakeup-1',
+            claimedAt: new Date('2026-08-30T12:00:02Z'),
+          },
+        },
+      });
+
+      const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      const task = (
+        saved?.content?.[1] as {
+          tool_call?: { backgroundTask?: Record<string, unknown> };
+        }
+      ).tool_call?.backgroundTask;
+      expect(task).toMatchObject({
+        taskId: 'task-1',
+        resultClaim: { kind: 'wakeup', claimId: 'wakeup-1' },
+      });
+    });
+
+    it('reports exhausted attachment-merge contention as unmatched instead of throwing', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: toolCallContent() });
+      const Message = mongoose.models.Message;
+      const casSpy = jest.spyOn(Message.collection, 'findOneAndUpdate').mockResolvedValue(null);
+      try {
+        /** A throw here escapes the settle retry loop and lands on ambiguous
+         * failure handling that can retire the completion; contention must
+         * surface as a retryable unmatched result. */
+        await expect(
+          updateToolCallResult({
+            userId: 'user123',
+            messageId: 'msg123',
+            conversationId: mockMessageData.conversationId as string,
+            toolCallId: 'call_bg',
+            output: 'settled output',
+            attachments: [{ file_id: 'file-contended', toolCallId: 'call_bg' }],
+          }),
+        ).resolves.toEqual({ matched: false, unfinished: false });
+        expect(casSpy.mock.calls.length).toBeGreaterThanOrEqual(8);
+      } finally {
+        casSpy.mockRestore();
+      }
+    });
+
+    it('disarms a previously armed completion wakeup when the new receipt omits it', async () => {
+      const content = toolCallContent();
+      (content[1].tool_call as Record<string, unknown>).backgroundTask = {
+        version: 1,
+        taskId: 'task-1',
+        toolName: 'execute_code',
+        status: 'completed',
+        settledAt: new Date('2026-08-30T12:00:00Z'),
+        completionWakeup: true,
+      };
+      await saveMessage(mockCtx, { ...mockMessageData, content });
+
+      await updateToolCallResult({
+        userId: 'user123',
+        messageId: 'msg123',
+        conversationId: mockMessageData.conversationId as string,
+        toolCallId: 'call_bg',
+        backgroundTask: {
+          taskId: 'task-1',
+          toolName: 'execute_code',
+          status: 'error',
+          settledAt: new Date('2026-08-30T12:00:02Z'),
+        },
+      });
+
+      const saved = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      const task = (
+        saved?.content?.[1] as {
+          tool_call?: { backgroundTask?: Record<string, unknown> };
+        }
+      ).tool_call?.backgroundTask;
+      expect(task).toMatchObject({ taskId: 'task-1', status: 'error' });
+      expect(task).not.toHaveProperty('completionWakeup');
+    });
+
+    it('lets a same-generation manual poll claim an anchored terminal receipt', async () => {
+      const settledAt = new Date('2026-09-22T09:00:00.000Z');
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        unfinished: true,
+        content: [
+          {
+            type: 'tool_call',
+            agentId: 'agent-a',
+            tool_call: {
+              id: 'call-same-generation',
+              name: 'slow_tool',
+              output: 'settled output',
+              backgroundTask: {
+                version: 1,
+                taskId: 'task-same-generation',
+                toolName: 'slow_tool',
+                status: 'completed',
+                settledAt,
+                completionWakeup: true,
+              },
+            },
+          },
+        ],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-same-generation',
+          kind: 'wakeup',
+          claimId: 'automatic-delivery',
+        }),
+      ).resolves.toEqual({ status: 'not_ready' });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-same-generation',
+          kind: 'manual',
+          claimId: 'manual-poll',
+        }),
+      ).resolves.toEqual({ status: 'not_ready' });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-same-generation',
+          kind: 'manual',
+          claimId: 'manual-poll',
+          allowUnfinished: true,
+        }),
+      ).resolves.toEqual({
+        status: 'acquired',
+        results: [
+          {
+            taskId: 'task-same-generation',
+            toolCallId: 'call-same-generation',
+            toolName: 'slow_tool',
+            status: 'completed',
+            output: 'settled output',
+            agentId: 'agent-a',
+            /** Carried through so a poll can report when the task settled. */
+            settledAt,
+          },
+        ],
+      });
+    });
+
+    it('restores same-generation claim ownership after the final response save', async () => {
+      const terminalContent = [
+        {
+          type: 'tool_call',
+          tool_call: {
+            id: 'call-finalize-race',
+            name: 'mutating_tool',
+            output: 'mutation completed',
+            backgroundTask: {
+              version: 1,
+              taskId: 'task-finalize-race',
+              toolName: 'mutating_tool',
+              status: 'completed',
+              settledAt: new Date(),
+              completionWakeup: true,
+            },
+          },
+        },
+      ];
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        unfinished: true,
+        content: terminalContent,
+      });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-finalize-race',
+          kind: 'manual',
+          claimId: 'manual-owner',
+          generationId: 'response-finalize-owner',
+          allowUnfinished: true,
+        }),
+      ).resolves.toMatchObject({ status: 'acquired' });
+
+      /** The final in-memory response did not observe the concurrent claim and
+       * rewrites the content part without it. The detached persistence retry
+       * must restore the mirrored owner before the receipt can be replayed. */
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        unfinished: false,
+        content: terminalContent,
+      });
+      await updateToolCallResult({
+        userId: 'user123',
+        conversationId: mockMessageData.conversationId as string,
+        messageId: 'msg123',
+        toolCallId: 'call-finalize-race',
+        output: 'mutation completed',
+        backgroundTask: {
+          taskId: 'task-finalize-race',
+          toolName: 'mutating_tool',
+          status: 'completed',
+          settledAt: new Date(),
+          completionWakeup: true,
+          resultClaim: {
+            kind: 'manual',
+            claimId: 'manual-owner',
+            claimedAt: new Date(),
+            generationId: 'response-finalize-owner',
+          },
+        },
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-finalize-race',
+          kind: 'manual',
+          claimId: 'competing-owner',
+        }),
+      ).resolves.toEqual({
+        status: 'claimed',
+        claim: {
+          kind: 'manual',
+          claimId: 'manual-owner',
+          generationId: 'response-finalize-owner',
+        },
+      });
+    });
+
+    it('recovers an unclaimed terminal receipt by task id after process-local state is lost', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            agentId: 'agent-a',
+            tool_call: {
+              id: 'call-recovered',
+              name: 'slow_tool',
+              output: 'durable result',
+              backgroundTask: {
+                version: 1,
+                taskId: 'task-recovered',
+                toolName: 'slow_tool',
+                status: 'completed',
+                settledAt: new Date(),
+              },
+            },
+          },
+        ],
+      });
+
+      const recovery = {
+        status: 'acquired',
+        messageId: 'msg123',
+        results: [
+          {
+            taskId: 'task-recovered',
+            toolCallId: 'call-recovered',
+            toolName: 'slow_tool',
+            status: 'completed',
+            output: 'durable result',
+            agentId: 'agent-a',
+            settledAt: expect.any(Date),
+          },
+        ],
+      };
+      const recover = () =>
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-recovered',
+          agentId: 'agent-a',
+          kind: 'manual',
+          claimId: 'recovery-poll',
+          generationId: 'response-recovery-owner',
+        });
+      await expect(recover()).resolves.toEqual(recovery);
+      await expect(recover()).resolves.toEqual(recovery);
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-recovered',
+          agentId: 'agent-a',
+          kind: 'manual',
+          claimId: 'competing-poll',
+        }),
+      ).resolves.toEqual({
+        status: 'claimed',
+        messageId: 'msg123',
+        claim: {
+          kind: 'manual',
+          claimId: 'recovery-poll',
+          generationId: 'response-recovery-owner',
+        },
+      });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'another-user',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-recovered',
+          kind: 'manual',
+          claimId: 'cross-user-poll',
+        }),
+      ).resolves.toEqual({ status: 'not_found' });
+    });
+
+    it('reports an exact durable launch handle as outcome unknown after executor loss', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            agentId: 'agent-a',
+            tool_call: {
+              id: 'call-lost',
+              name: 'mutating_tool',
+              output: JSON.stringify({
+                background_task_id: 'task-lost',
+                tool: 'mutating_tool',
+                status: 'running',
+                message: 'Use check_background_task to poll.',
+              }),
+            },
+          },
+        ],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-lost',
+          agentId: 'agent-a',
+          kind: 'manual',
+          claimId: 'recovery-poll',
+        }),
+      ).resolves.toEqual({ status: 'outcome_unknown', toolName: 'mutating_tool' });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-lost',
+          agentId: 'agent-b',
+          kind: 'manual',
+          claimId: 'wrong-agent-poll',
+        }),
+      ).resolves.toEqual({ status: 'not_found' });
+    });
+
+    it('leaves a durable subagent handle to the routed subagent store', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-subagent',
+              name: 'subagent',
+              output: JSON.stringify({
+                background_task_id: 'task-subagent',
+                subagent_thread_id: 'thread-subagent',
+                tool: 'subagent',
+                subagent_type: 'researcher',
+                status: 'running',
+                progress: 0,
+              }),
+            },
+          },
+        ],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          taskId: 'task-subagent',
+          kind: 'manual',
+          claimId: 'subagent-poll',
+        }),
+      ).resolves.toEqual({ status: 'not_found' });
+    });
+
+    it('claims a terminal result whose persisted claim stamp is a stored null', async () => {
+      /** A full-row save can persist `resultClaim: null`, and the
+       * subfield-preserving settle write keeps it where the old whole-object
+       * rewrite dropped it. Every layer must read that as unclaimed — a
+       * `$exists: false` fence would strand the part as terminal but
+       * permanently unclaimable. */
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-null-claim',
+              name: 'slow_tool',
+              output: 'done',
+              backgroundTask: {
+                version: 1,
+                taskId: 'task-null-claim',
+                toolName: 'slow_tool',
+                status: 'completed',
+                settledAt: new Date(),
+                completionWakeup: true,
+                resultClaim: null,
+              },
+            },
+          },
+        ],
+      });
+
+      /** The stored stamp must actually BE null, or this test proves nothing. */
+      const stored = await Message.findOne({ messageId: 'msg123', user: 'user123' }).lean();
+      const storedTask = (
+        stored?.content?.[0] as { tool_call?: { backgroundTask?: Record<string, unknown> } }
+      ).tool_call?.backgroundTask;
+      expect(storedTask).toHaveProperty('resultClaim', null);
+
+      const claim = await claimBackgroundToolResults({
+        userId: 'user123',
+        conversationId: mockMessageData.conversationId as string,
+        messageId: 'msg123',
+        taskId: 'task-null-claim',
+        kind: 'wakeup',
+        claimId: 'delivery-null',
+      });
+      expect(claim.status).toBe('acquired');
+    });
+
+    it('claims a cancelled ordinary background-tool result as terminal evidence', async () => {
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-cancelled-tool',
+              name: 'bash_tool',
+              output: 'Background task cancellation requested',
+              backgroundTask: {
+                version: 1,
+                taskId: 'task-cancelled-tool',
+                toolName: 'bash_tool',
+                status: 'error',
+                cancelled: true,
+                settledAt: new Date(),
+                completionWakeup: true,
+              },
+            },
+          },
+        ],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-cancelled-tool',
+          kind: 'wakeup',
+          claimId: 'delivery-cancelled-tool',
+        }),
+      ).resolves.toEqual({
+        status: 'acquired',
+        results: [
+          {
+            taskId: 'task-cancelled-tool',
+            toolCallId: 'call-cancelled-tool',
+            toolName: 'bash_tool',
+            status: 'cancelled',
+            output: 'Background task cancellation requested',
+            settledAt: expect.any(Date),
+          },
+        ],
+      });
+    });
+
+    it('elects one result consumer and batches terminal siblings for a wakeup', async () => {
+      const terminal = (id: string, taskId: string, output: string) => ({
+        type: 'tool_call',
+        agentId: 'agent-a',
+        tool_call: {
+          id,
+          name: 'slow_tool',
+          output,
+          backgroundTask: {
+            version: 1,
+            taskId,
+            toolName: 'slow_tool',
+            status: 'completed',
+            settledAt: new Date(),
+            completionWakeup: true,
+          },
+        },
+      });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [terminal('call-1', 'task-1', 'one'), terminal('call-2', 'task-2', 'two')],
+      });
+
+      const wakeup = await claimBackgroundToolResults({
+        userId: 'user123',
+        conversationId: mockMessageData.conversationId as string,
+        messageId: 'msg123',
+        taskId: 'task-1',
+        kind: 'wakeup',
+        claimId: 'delivery-1',
+      });
+      expect(wakeup).toEqual({
+        status: 'acquired',
+        results: [
+          {
+            taskId: 'task-1',
+            toolCallId: 'call-1',
+            toolName: 'slow_tool',
+            status: 'completed',
+            output: 'one',
+            agentId: 'agent-a',
+            settledAt: expect.any(Date),
+          },
+          {
+            taskId: 'task-2',
+            toolCallId: 'call-2',
+            toolName: 'slow_tool',
+            status: 'completed',
+            output: 'two',
+            agentId: 'agent-a',
+            settledAt: expect.any(Date),
+          },
+        ],
+      });
+      await Message.updateOne(
+        { messageId: 'msg123', user: 'user123' },
+        { $push: { content: terminal('call-3', 'task-3', 'three') } },
+      );
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-1',
+          kind: 'wakeup',
+          claimId: 'delivery-1',
+        }),
+      ).resolves.toEqual(wakeup);
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-2',
+          kind: 'manual',
+          claimId: 'poll-1',
+        }),
+      ).resolves.toEqual({
+        status: 'claimed',
+        claim: { kind: 'wakeup', claimId: 'delivery-1' },
+      });
+      /** V1 producers have no completionReceipt marker, but the V1 resolver
+       * acquires resultClaim before delivery. A later batch must exclude it. */
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-3',
+          kind: 'wakeup',
+          claimId: 'delivery-2',
+        }),
+      ).resolves.toMatchObject({
+        status: 'acquired',
+        results: [{ taskId: 'task-3', output: 'three' }],
+      });
+    });
+
+    it.each([true, false])(
+      'keeps independent receipt ownership out of message batches (root=%s)',
+      async (receiptRoot) => {
+        const terminal = (taskId: string, receipt: boolean) => ({
+          type: 'tool_call',
+          tool_call: {
+            id: taskId,
+            output: taskId,
+            backgroundTask: {
+              taskId,
+              toolName: 'tool',
+              status: 'completed',
+              completionWakeup: true,
+              ...(receipt ? { completionReceipt: true } : {}),
+            },
+          },
+        });
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          content: [
+            terminal('root', receiptRoot),
+            terminal('independent', true),
+            terminal('message-only', false),
+          ],
+        });
+        const input = {
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'root',
+          kind: 'wakeup' as const,
+          claimId: 'delivery',
+          limit: 16,
+        };
+        const claim = await claimBackgroundToolResults(input);
+        expect(claim.status).toBe('acquired');
+        if (claim.status !== 'acquired') throw new Error('Expected acquired claim');
+        expect(claim.results.map((r) => r.taskId)).toEqual(
+          receiptRoot ? ['root'] : ['root', 'message-only'],
+        );
+        await expect(claimBackgroundToolResults({ ...input, limit: 1 })).resolves.toEqual(claim);
+        await expect(
+          claimBackgroundToolResults({ ...input, taskId: 'independent', claimId: 'other' }),
+        ).resolves.toMatchObject({
+          status: 'acquired',
+          results: [{ taskId: 'independent' }],
+        });
+      },
+    );
+
+    it('bounds escaped metadata before claiming and freezes membership across competing same-owner preparations', async () => {
+      const ids = Array.from({ length: 16 }, (_, i) => `${i}${'\u0001'.repeat(250)}`);
+      const terminal = (id: string) => ({
+        type: 'tool_call',
+        tool_call: {
+          id,
+          output: 'done',
+          backgroundTask: {
+            taskId: id,
+            toolName: '\u0001'.repeat(256),
+            status: 'completed',
+            completionWakeup: true,
+          },
+        },
+      });
+      await saveMessage(mockCtx, { ...mockMessageData, content: ids.map(terminal) });
+      const input = {
+        userId: 'user123',
+        conversationId: mockMessageData.conversationId as string,
+        messageId: 'msg123',
+        taskId: ids[15],
+        kind: 'wakeup' as const,
+        claimId: 'delivery',
+        limit: 16,
+        maxMetadataChars: 16 * 1024 - 256,
+      };
+      const attempts = await Promise.all([
+        claimBackgroundToolResults(input),
+        claimBackgroundToolResults(input),
+      ]);
+      const claim = attempts.find((result) => result.status === 'acquired');
+      if (claim?.status !== 'acquired') throw new Error('No claim elected');
+      expect(claim.results.some((r) => r.taskId === ids[15])).toBe(true);
+      expect(claim.results.length).toBeLessThan(16);
+      expect(
+        JSON.stringify(claim.results.map(backgroundResultMetadata)).length,
+      ).toBeLessThanOrEqual(input.maxMetadataChars);
+      await Message.updateOne(
+        { messageId: 'msg123', user: 'user123' },
+        { $push: { content: terminal('late') } },
+      );
+      await expect(claimBackgroundToolResults({ ...input, limit: 1 })).resolves.toEqual(claim);
+      await expect(
+        claimBackgroundToolResults({ ...input, taskId: 'late', claimId: 'later' }),
+      ).resolves.toMatchObject({ status: 'acquired' });
+    });
+
+    it('revalidates each sibling inside the atomic batch claim', async () => {
+      const terminal = (taskId: string) => ({
+        type: 'tool_call',
+        tool_call: {
+          id: `call-${taskId}`,
+          name: 'slow_tool',
+          output: taskId,
+          backgroundTask: {
+            version: 1,
+            taskId,
+            toolName: 'slow_tool',
+            status: 'completed',
+            settledAt: new Date(),
+            completionWakeup: true,
+          },
+        },
+      });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [terminal('root'), terminal('stale-sibling')],
+      });
+      const originalFindOneAndUpdate = Message.collection.findOneAndUpdate.bind(Message.collection);
+      const claimWrite = jest
+        .spyOn(Message.collection, 'findOneAndUpdate')
+        .mockImplementationOnce(async (...args) => {
+          await Message.collection.updateOne(
+            { user: 'user123', messageId: 'msg123' },
+            { $set: { 'content.1.tool_call.backgroundTask.status': 'running' } },
+          );
+          return originalFindOneAndUpdate(...args);
+        });
+
+      try {
+        await expect(
+          claimBackgroundToolResults({
+            userId: 'user123',
+            conversationId: mockMessageData.conversationId as string,
+            messageId: 'msg123',
+            taskId: 'root',
+            kind: 'wakeup',
+            claimId: 'delivery-root',
+          }),
+        ).resolves.toMatchObject({
+          status: 'acquired',
+          results: [expect.objectContaining({ taskId: 'root' })],
+        });
+      } finally {
+        claimWrite.mockRestore();
+      }
+
+      const saved = await Message.findOne({ user: 'user123', messageId: 'msg123' }).lean();
+      expect(saved?.content?.[1]).not.toHaveProperty('tool_call.backgroundTask.resultClaim');
+    });
+
+    it('does not batch a terminal sibling that elected poll-only delivery', async () => {
+      const terminal = (taskId: string, completionWakeup: boolean) => ({
+        type: 'tool_call',
+        tool_call: {
+          id: `call-${taskId}`,
+          name: 'slow_tool',
+          output: taskId,
+          backgroundTask: {
+            version: 1,
+            taskId,
+            toolName: 'slow_tool',
+            status: 'completed',
+            settledAt: new Date(),
+            ...(completionWakeup ? { completionWakeup: true } : {}),
+          },
+        },
+      });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [terminal('wakeup', true), terminal('poll-only', false)],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'wakeup',
+          kind: 'wakeup',
+          claimId: 'delivery-1',
+        }),
+      ).resolves.toMatchObject({
+        status: 'acquired',
+        results: [expect.objectContaining({ taskId: 'wakeup' })],
+      });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'poll-only',
+          kind: 'manual',
+          claimId: 'poll-1',
+        }),
+      ).resolves.toMatchObject({
+        status: 'acquired',
+        results: [expect.objectContaining({ taskId: 'poll-only' })],
+      });
+    });
+
+    it('uses nested tool-call agent identity when batching sibling results', async () => {
+      const backgroundTask = (taskId: string) => ({
+        version: 1,
+        taskId,
+        toolName: 'slow_tool',
+        status: 'completed',
+        settledAt: new Date(),
+        completionWakeup: true,
+      });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            agentId: 'agent-a',
+            tool_call: {
+              id: 'call-a',
+              name: 'slow_tool',
+              output: 'a',
+              backgroundTask: backgroundTask('task-a'),
+            },
+          },
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-b',
+              agentId: 'agent-b',
+              name: 'slow_tool',
+              output: 'b',
+              backgroundTask: backgroundTask('task-b'),
+            },
+          },
+        ],
+      });
+
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-a',
+          agentId: 'agent-a',
+          kind: 'wakeup',
+          claimId: 'delivery-a',
+        }),
+      ).resolves.toEqual({
+        status: 'acquired',
+        results: [
+          {
+            taskId: 'task-a',
+            toolCallId: 'call-a',
+            toolName: 'slow_tool',
+            status: 'completed',
+            output: 'a',
+            agentId: 'agent-a',
+            settledAt: expect.any(Date),
+          },
+        ],
+      });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-b',
+          agentId: 'agent-b',
+          kind: 'manual',
+          claimId: 'poll-b',
+        }),
+      ).resolves.toMatchObject({
+        status: 'acquired',
+        results: [expect.objectContaining({ taskId: 'task-b', agentId: 'agent-b' })],
+      });
+    });
+
+    it('releases only the exact wakeup batch claim', async () => {
+      const task = {
+        version: 1,
+        toolName: 'slow_tool',
+        status: 'completed',
+        settledAt: new Date(),
+        resultClaim: { kind: 'wakeup', claimId: 'delivery-1', claimedAt: new Date() },
+      };
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-1',
+              name: 'slow_tool',
+              output: 'one',
+              backgroundTask: { ...task, taskId: 'task-1' },
+            },
+          },
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-2',
+              name: 'slow_tool',
+              output: 'two',
+              backgroundTask: {
+                ...task,
+                taskId: 'task-2',
+                resultClaim: { kind: 'manual', claimId: 'poll-1', claimedAt: new Date() },
+              },
+            },
+          },
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-3',
+              name: 'slow_tool',
+              output: 'three',
+              backgroundTask: { ...task, taskId: 'task-3' },
+            },
+          },
+        ],
+      });
+
+      await expect(
+        releaseBackgroundToolResultClaims({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          kind: 'wakeup',
+          claimId: 'delivery-1',
+        }),
+      ).resolves.toBe(true);
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-1',
+          kind: 'manual',
+          claimId: 'poll-2',
+        }),
+      ).resolves.toMatchObject({ status: 'acquired' });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-3',
+          kind: 'manual',
+          claimId: 'poll-3',
+        }),
+      ).resolves.toMatchObject({ status: 'acquired' });
+      await expect(
+        claimBackgroundToolResults({
+          userId: 'user123',
+          conversationId: mockMessageData.conversationId as string,
+          messageId: 'msg123',
+          taskId: 'task-2',
+          kind: 'wakeup',
+          claimId: 'delivery-2',
+        }),
+      ).resolves.toEqual({
+        status: 'claimed',
+        claim: { kind: 'manual', claimId: 'poll-1' },
+      });
     });
 
     it('keeps a sibling AGENT’s attachment when both id and file key collide', async () => {
@@ -825,58 +3095,52 @@ describe('Message Operations', () => {
     });
   });
 
-  describe('deleteMessagesSince', () => {
-    it('should delete messages only for the authenticated user', async () => {
-      const conversationId = uuidv4();
-
-      // Create multiple messages in the same conversation
-      await saveMessage(mockCtx, {
-        messageId: 'msg1',
-        conversationId,
-        text: 'First message',
-        user: 'user123',
-      });
-
-      await saveMessage(mockCtx, {
-        messageId: 'msg2',
-        conversationId,
-        text: 'Second message',
-        user: 'user123',
-      });
-
-      await waitForTimestampTick();
-
-      await saveMessage(mockCtx, {
-        messageId: 'msg3',
-        conversationId,
-        text: 'Third message',
-        user: 'user123',
-      });
-
-      // Delete messages since message2 (this should only delete messages created AFTER msg2)
-      await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'msg2',
-        conversationId,
-      });
-
-      // Verify msg1 and msg2 remain, msg3 is deleted
-      const remainingMessages = await Message.find({ conversationId, user: 'user123' });
-      expect(remainingMessages).toHaveLength(2);
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg1');
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg2');
-      expect(remainingMessages.map((m) => m.messageId)).not.toContain('msg3');
-    });
-
-    it('should return undefined if no message is found', async () => {
-      const result = await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'nonexistent',
-        conversationId: 'convo123',
-      });
-      expect(result).toBeUndefined();
-    });
-  });
-
   describe('CLIENT_MESSAGE_SELECT projection', () => {
+    it('returns what started a turn to the client read and to no other', async () => {
+      const conversationId = uuidv4();
+      const trigger = {
+        event: { type: 'subagent.completion', occurredAt: '2026-11-20T10:00:00.000Z' },
+        subject: { kind: 'schedule', id: 'schedule-1' },
+        origin: {
+          event: { type: 'schedule.occurrence', occurredAt: '2026-11-20T09:00:00.000Z' },
+        },
+      };
+      const row = { conversationId, user: 'user123', isCreatedByUser: true };
+      await saveMessage(mockCtx, {
+        ...row,
+        messageId: 'triggered',
+        text: 'wake',
+        trigger,
+      } as never);
+      await saveMessage(mockCtx, { ...row, messageId: 'typed', text: 'hello' });
+      const wire = (messages: unknown) =>
+        JSON.parse(JSON.stringify(messages)) as Array<Record<string, unknown>>;
+      const filter = { conversationId, user: 'user123' };
+
+      const listed = wire(await getMessages(filter, CLIENT_MESSAGE_SELECT));
+      const paged = wire(
+        (
+          await createMessageMethods(mongoose).getMessagesByCursor(filter, {
+            sortOrder: 1,
+            select: CLIENT_MESSAGE_SELECT,
+          })
+        ).messages,
+      );
+      for (const messages of [listed, paged]) {
+        expect(messages.map((message) => message.messageId)).toEqual(['triggered', 'typed']);
+        expect(messages[0].trigger).toEqual(trigger);
+        expect(messages[0]).not.toHaveProperty('_id');
+        expect(messages[1]).not.toHaveProperty('trigger');
+      }
+
+      for (const message of wire(await getMessages(filter))) {
+        expect(message).not.toHaveProperty('trigger');
+      }
+      for (const message of wire(await getMessages(filter, 'text messageId'))) {
+        expect(message).not.toHaveProperty('trigger');
+      }
+    });
+
     it('strips server-internal fields and dead SERP verticals, keeping rendered data', async () => {
       const conversationId = uuidv4();
       await Message.create({
@@ -886,7 +3150,27 @@ describe('Message Operations', () => {
         isCreatedByUser: false,
         sender: 'Agent',
         text: 'visible text',
-        content: [{ type: 'text', text: 'part text' }],
+        content: [
+          { type: 'text', text: 'part text' },
+          {
+            type: 'tool_call',
+            tool_call: {
+              id: 'call-background',
+              backgroundTask: {
+                version: 1,
+                taskId: 'task-visible',
+                toolName: 'slow_tool',
+                status: 'completed',
+                settledAt: new Date(),
+                resultClaim: {
+                  kind: 'wakeup',
+                  claimId: 'private-delivery-identity',
+                  claimedAt: new Date(),
+                },
+              },
+            },
+          },
+        ],
         tokenCount: 42,
         conversationSignature: 'sig',
         clientId: 'client-1',
@@ -896,6 +3180,7 @@ describe('Message Operations', () => {
         contextMeta: { anything: true },
         langfuseSampled: true,
         langfuseDestinationIds: ['lf-1'],
+        langfuseRunId: 'run-1',
         metadata: {
           usage: { input: 10, output: 20 },
           thoughtSignatures: { tool_1: 'opaque' },
@@ -942,7 +3227,12 @@ describe('Message Operations', () => {
       );
 
       expect(message.text).toBe('visible text');
-      expect(message.content).toHaveLength(1);
+      expect(message.content).toHaveLength(2);
+      const projectedTask = (
+        message.content?.[1] as { tool_call?: { backgroundTask?: Record<string, unknown> } }
+      ).tool_call?.backgroundTask;
+      expect(projectedTask).toMatchObject({ taskId: 'task-visible' });
+      expect(projectedTask).not.toHaveProperty('resultClaim');
       expect(message.tokenCount).toBe(42);
       const metadata = message.metadata as Record<string, unknown>;
       expect(metadata.usage).toBeDefined();
@@ -960,6 +3250,7 @@ describe('Message Operations', () => {
         'contextMeta',
         'langfuseSampled',
         'langfuseDestinationIds',
+        'langfuseRunId',
         'subagentTask',
       ]) {
         expect(hidden[field]).toBeUndefined();
@@ -1068,6 +3359,51 @@ describe('Message Operations', () => {
   });
 
   describe('getMessagesForSubagentThreadView', () => {
+    it('projects recovery enrollment without exposing private journal metadata', async () => {
+      const conversationId = uuidv4();
+      for (const captured of [false, true, 'deleted'] as const) {
+        await saveMessage(mockCtx, {
+          messageId: `captured-${captured}:user`,
+          conversationId,
+          user: 'user123',
+          text: 'Input',
+          ...(captured
+            ? {
+                subagentContent: {
+                  version: 1 as const,
+                  throughSequence: 12,
+                  ...(captured === 'deleted' ? { deleted: true } : {}),
+                },
+              }
+            : {}),
+        });
+      }
+      const messages = await getMessagesForSubagentThreadView({
+        user: 'user123',
+        conversationId,
+        limit: 3,
+        textCodePointLimit: 100,
+      });
+      expect(messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            messageId: 'captured-true:user',
+            contentRecoveryAvailable: true,
+          }),
+          expect.objectContaining({
+            messageId: 'captured-false:user',
+            contentRecoveryAvailable: false,
+          }),
+          expect.objectContaining({
+            messageId: 'captured-deleted:user',
+            contentRecoveryAvailable: false,
+          }),
+        ]),
+      );
+      expect(JSON.stringify(messages)).not.toContain('subagentContent');
+      expect(JSON.stringify(messages)).not.toContain('throughSequence');
+    });
+
     it('bounds text in MongoDB before returning the public projection', async () => {
       const conversationId = uuidv4();
       await saveMessage(mockCtx, {
@@ -1214,6 +3550,71 @@ describe('Message Operations', () => {
       );
     });
 
+    it('keeps the budgeted timeline a contiguous newest suffix past an oversized entry', async () => {
+      const conversationId = uuidv4();
+      await saveMessage(mockCtx, {
+        messageId: 'task-suffix:assistant',
+        conversationId,
+        text: '',
+        user: 'user123',
+        content: [
+          ...Array.from({ length: 5 }, (_, index) => ({
+            type: 'text',
+            text: `older-${index}`,
+          })),
+          ...Array.from({ length: 8 }, (_, index) => ({
+            type: 'text',
+            text: `newest-${index}-${'b'.repeat(8_400)}`,
+          })),
+        ],
+      });
+
+      const messages = await getMessagesForSubagentThreadView({
+        user: 'user123',
+        conversationId,
+        limit: 1,
+        textCodePointLimit: 8_192,
+      });
+
+      const activity = messages[0].subagentActivity as Array<{ type: string; text: string }>;
+      expect(activity.length).toBeGreaterThan(0);
+      expect(activity.length).toBeLessThan(8);
+      expect(activity.every((item) => item.text.startsWith('newest-'))).toBe(true);
+      expect(activity[activity.length - 1].text).toContain('newest-7-');
+      expect(JSON.stringify(activity)).not.toContain('older-');
+      expect(messages[0].subagentActivityProjectionTruncated).toBe(true);
+    });
+
+    it('fits ordinary persisted child activity into the aggregate byte budget, newest first', async () => {
+      const conversationId = uuidv4();
+      await saveMessage(mockCtx, {
+        messageId: 'task-budget:assistant',
+        conversationId,
+        text: '',
+        user: 'user123',
+        content: Array.from({ length: 12 }, (_, index) => ({
+          type: 'text',
+          text: `chunk-${index}-${'z'.repeat(8_000)}`,
+        })),
+      });
+
+      const messages = await getMessagesForSubagentThreadView({
+        user: 'user123',
+        conversationId,
+        limit: 1,
+        textCodePointLimit: 8_192,
+      });
+
+      const activity = messages[0].subagentActivity as Array<{ type: string; text: string }>;
+      expect(activity.length).toBeGreaterThan(0);
+      expect(activity.length).toBeLessThan(12);
+      expect(activity[activity.length - 1].text).toContain('chunk-11-');
+      expect(activity[0].text).toContain(`chunk-${12 - activity.length}-`);
+      const totalBytes = activity.reduce((sum, item) => sum + item.text.length, 0);
+      expect(totalBytes).toBeLessThanOrEqual(64 * 1024);
+      expect(messages[0].subagentActivityProjectionTruncated).toBe(true);
+    });
+
     it('bounds ordinary persisted child activity before returning it to the API', async () => {
       const conversationId = uuidv4();
       await saveMessage(mockCtx, {
@@ -1231,8 +3632,8 @@ describe('Message Operations', () => {
             tool_call: {
               id: 'move-1',
               name: 'submit_move',
-              args: 'x'.repeat(2_000),
-              output: 'y'.repeat(4_000),
+              args: 'x'.repeat(3_000),
+              output: 'y'.repeat(5_000),
               progress: 1,
               inputValidationError: true,
             },
@@ -1272,8 +3673,8 @@ describe('Message Operations', () => {
           outputTruncated: true,
         }),
       );
-      expect(retainedTool.input.length).toBeLessThan(2_000);
-      expect(retainedTool.output.length).toBeLessThan(4_000);
+      expect(retainedTool.input.length).toBeLessThan(3_000);
+      expect(retainedTool.output.length).toBeLessThan(5_000);
       const retainedLabel = messages[0].subagentActivity?.find(
         (activity) => (activity as { type?: string }).type === 'activity_label',
       ) as { agentIds: string[]; labelTruncated: boolean; toolCallIds: string[] };
@@ -1281,8 +3682,8 @@ describe('Message Operations', () => {
       expect(retainedLabel.agentIds).toHaveLength(8);
       expect(retainedLabel.labelTruncated).toBe(true);
       expect(JSON.stringify(messages[0])).not.toContain('activity-0');
-      expect(JSON.stringify(messages[0])).not.toContain('x'.repeat(1_000));
-      expect(JSON.stringify(messages[0])).not.toContain('y'.repeat(2_000));
+      expect(JSON.stringify(messages[0])).not.toContain('x'.repeat(2_049));
+      expect(JSON.stringify(messages[0])).not.toContain('y'.repeat(4_097));
     });
 
     it('bounds public control receipts before materializing the message page', async () => {
@@ -1344,8 +3745,8 @@ describe('Message Operations', () => {
           ),
       );
       for (const receipt of message.subagentTask?.controlReceipts ?? []) {
-        expect(Buffer.byteLength(receipt.message ?? '', 'utf8')).toBeLessThanOrEqual(512);
-        expect(receipt.messageTruncated).toBe(true);
+        expect(receipt.message).toHaveLength(4_096);
+        expect(receipt.messageTruncated).not.toBe(true);
         expect(receipt).not.toHaveProperty('fingerprint');
       }
       expect(message.subagentTask).not.toHaveProperty('attemptKey');
@@ -1396,6 +3797,9 @@ describe('Message Operations', () => {
             message.subagentTranscriptProjectionTruncated === true,
         ),
       ).toHaveLength(1);
+      /** Three reads: the page, recent sources, and one single-snapshot read
+       * that yields both the selected task's messages and its source — the
+       * replacement for a `$facet`, which Amazon DocumentDB does not support. */
       expect(aggregateSpy).toHaveBeenCalledTimes(3);
       const messagesPipeline = aggregateSpy.mock.calls[0][0] as unknown as Array<
         Record<string, unknown>
@@ -1406,10 +3810,12 @@ describe('Message Operations', () => {
       const selectedPipeline = aggregateSpy.mock.calls[2][0] as unknown as Array<
         Record<string, unknown>
       >;
+      for (const [pipeline] of aggregateSpy.mock.calls) {
+        expect(pipeline).not.toEqual(
+          expect.arrayContaining([expect.objectContaining({ $facet: expect.anything() })]),
+        );
+      }
       expect(messagesPipeline[2]).toEqual({ $limit: SUBAGENT_TRANSCRIPT_PAGE_LIMIT });
-      expect(messagesPipeline).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ $facet: expect.anything() })]),
-      );
       expect(recentSourcesPipeline[2]).toEqual({
         $limit: SUBAGENT_TRANSCRIPT_PAGE_LIMIT * 2,
       });
@@ -1456,6 +3862,113 @@ describe('Message Operations', () => {
       expect(messages[0]).not.toHaveProperty('subagentTranscript');
       expect(messages[0].subagentTranscriptProjectionTruncated).toBe(true);
     });
+
+    it.each([1, 2] as const)(
+      'uses projection version %s with steering-aware legacy catch-up',
+      async (version) => {
+        const conversationId = uuidv4();
+        const transcript = JSON.stringify([
+          { type: 'human', data: { content: 'Initial task' } },
+          { type: 'ai', data: { content: 'Before guidance' } },
+          {
+            type: 'human',
+            data: { content: 'Guidance', additional_kwargs: { injected: true, source: 'steer' } },
+          },
+          { type: 'ai', data: { content: 'After guidance' } },
+        ]);
+        const projection = JSON.stringify([
+          { type: 'writing', text: 'Earlier incomplete projection' },
+        ]);
+        await saveMessage(mockCtx, {
+          messageId: 'task-steering:assistant',
+          conversationId,
+          user: 'user123',
+          text: 'Final',
+          subagentTranscript: {
+            taskId: 'task-steering',
+            mode: 'replace',
+            messagesJson: transcript,
+          },
+          subagentActivityProjection: {
+            taskId: 'task-steering',
+            version,
+            activityJson: projection,
+            truncated: false,
+          },
+        });
+        const [message] = await getMessagesForSubagentThreadView({
+          user: 'user123',
+          conversationId,
+          selectedTaskId: 'task-steering',
+          limit: 1,
+          textCodePointLimit: 8192,
+        });
+        if (version === 1) {
+          expect(message.subagentTranscript?.messagesJson).toBe(transcript);
+          expect(message.subagentActivityProjectionJson).toBe(projection);
+        } else {
+          expect(message.subagentActivityProjectionJson).toBe(projection);
+          expect(message.subagentTranscript).toBeUndefined();
+        }
+      },
+    );
+
+    it.each([undefined, 'task-long'] as const)(
+      'retains the legacy fallback beside bounded steering history with selected task %s',
+      async (selectedTaskId) => {
+        const conversationId = uuidv4();
+        const prompt = 'Long current task. '.repeat(575);
+        const projection = JSON.stringify([
+          { type: 'reasoning', text: 'Retained current reasoning.' },
+          { type: 'writing', text: 'Retained current activity.' },
+        ]);
+        const transcript = JSON.stringify([
+          { type: 'human', data: { content: 'Previous task.' } },
+          {
+            type: 'human',
+            data: {
+              content: 'Previous guidance.',
+              additional_kwargs: { injected: true, source: 'steer' },
+            },
+          },
+          { type: 'human', data: { content: prompt } },
+          { type: 'ai', data: { content: 'Current activity.' } },
+        ]);
+        await saveMessage(mockCtx, {
+          messageId: 'task-long:user',
+          conversationId,
+          user: 'user123',
+          text: prompt,
+          isCreatedByUser: true,
+        });
+        await saveMessage(mockCtx, {
+          messageId: 'task-long:assistant',
+          parentMessageId: 'task-long:user',
+          conversationId,
+          user: 'user123',
+          text: 'Result',
+          subagentTranscript: { taskId: 'task-long', mode: 'replace', messagesJson: transcript },
+          subagentActivityProjection: {
+            taskId: 'task-long',
+            version: 1,
+            activityJson: projection,
+            truncated: false,
+          },
+        });
+        const records = await getMessagesForSubagentThreadView({
+          user: 'user123',
+          conversationId,
+          selectedTaskId,
+          limit: 3,
+          textCodePointLimit: 8192,
+        });
+        const input = records.find((message) => message.messageId === 'task-long:user');
+        const assistant = records.find((message) => message.messageId === 'task-long:assistant');
+        expect(input?.textProjectionTruncated).toBe(true);
+        expect(assistant?.subagentActivityProjectionJson).toBe(projection);
+        expect(assistant?.subagentTranscript?.messagesJson).toBe(transcript);
+      },
+    );
 
     it('prefers the bounded settlement projection without materializing its private transcript', async () => {
       const conversationId = uuidv4();
@@ -1549,6 +4062,76 @@ describe('Message Operations', () => {
           status: 'running',
           statusDerived: true,
         }),
+      ]);
+    });
+
+    /**
+     * A task is two rows: its brief, written when it is dispatched, and its reply, written when
+     * it ends. Once the reply exists it is the task's newest row, so its time alone says when the
+     * task finished and nothing of how long it ran.
+     */
+    it('reports when each task was dispatched beside when its newest row was written', async () => {
+      const conversationId = uuidv4();
+      await Message.create([
+        {
+          user: 'user123',
+          messageId: 'task-done:user',
+          conversationId,
+          isCreatedByUser: true,
+          createdAt: new Date('2026-08-21T10:00:00.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-done:assistant',
+          conversationId,
+          isCreatedByUser: false,
+          createdAt: new Date('2026-08-21T10:04:30.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-live:user',
+          conversationId,
+          isCreatedByUser: true,
+          createdAt: new Date('2026-08-21T10:05:00.000Z'),
+        },
+        {
+          user: 'user123',
+          messageId: 'task-briefless:assistant',
+          conversationId,
+          isCreatedByUser: false,
+          createdAt: new Date('2026-08-21T09:00:00.000Z'),
+        },
+      ]);
+
+      const times = (record: {
+        tasks: Array<{ messageId: string; createdAt?: Date; startedAt?: Date | null }>;
+      }) =>
+        record.tasks.map((task) => [
+          task.messageId,
+          task.createdAt?.toISOString(),
+          task.startedAt?.toISOString(),
+        ]);
+
+      const [record] = await listSubagentTasksForThreads({
+        user: 'user123',
+        conversationIds: [conversationId],
+        limitPerThread: 5,
+      });
+      expect(times(record)).toEqual([
+        ['task-live:user', '2026-08-21T10:05:00.000Z', '2026-08-21T10:05:00.000Z'],
+        ['task-done:assistant', '2026-08-21T10:04:30.000Z', '2026-08-21T10:00:00.000Z'],
+        /** A reply whose brief is not among the rows read has no start to report. */
+        ['task-briefless:assistant', '2026-08-21T09:00:00.000Z', undefined],
+      ]);
+
+      /** The one newest task per child comes from its own read, and carries its start too. */
+      const [newest] = await listSubagentTasksForThreads({
+        user: 'user123',
+        conversationIds: [conversationId],
+        limitPerThread: 1,
+      });
+      expect(times(newest)).toEqual([
+        ['task-live:user', '2026-08-21T10:05:00.000Z', '2026-08-21T10:05:00.000Z'],
       ]);
     });
 
@@ -1756,6 +4339,28 @@ describe('Message Operations', () => {
   });
 
   describe('deleteMessages', () => {
+    it('does not discover journals for an exact ordinary message id', async () => {
+      const messageId = uuidv4();
+      await saveMessage(mockCtx, {
+        messageId,
+        conversationId: uuidv4(),
+        user: 'user123',
+        text: 'Ordinary chat',
+      });
+      const find = jest.spyOn(Message, 'find');
+      const journalDelete = jest.spyOn(mongoose.models.SubagentContent, 'deleteMany');
+      try {
+        await expect(deleteMessages({ user: 'user123', messageId })).resolves.toMatchObject({
+          deletedCount: 1,
+        });
+        expect(find).not.toHaveBeenCalled();
+        expect(journalDelete).not.toHaveBeenCalled();
+      } finally {
+        find.mockRestore();
+        journalDelete.mockRestore();
+      }
+    });
+
     it('should delete messages with the correct filter', async () => {
       // Save some messages for different users
       await saveMessage(mockCtx, mockMessageData);
@@ -1811,38 +4416,6 @@ describe('Message Operations', () => {
         user: 'victim123',
       });
       expect(originalMessage?.text).toBe('Victim message');
-    });
-
-    it("should not allow deleting messages from another user's conversation", async () => {
-      const victimConversationId = uuidv4();
-      const victimMessageId = 'victim-msg-123';
-
-      // Save a message as the victim
-      await saveMessage(
-        { userId: 'victim123' },
-        {
-          messageId: victimMessageId,
-          conversationId: victimConversationId,
-          text: 'Victim message',
-          user: 'victim123',
-        },
-      );
-
-      // Attacker tries to delete from victim's conversation
-      const result = await deleteMessagesSince('attacker123', {
-        messageId: victimMessageId,
-        conversationId: victimConversationId,
-      });
-
-      expect(result).toBeUndefined();
-
-      // Verify the victim's message still exists
-      const victimMessage = await Message.findOne({
-        messageId: victimMessageId,
-        user: 'victim123',
-      });
-      expect(victimMessage).toBeTruthy();
-      expect(victimMessage?.text).toBe('Victim message');
     });
 
     it("should not allow inserting a new message into another user's conversation", async () => {
@@ -2020,6 +4593,91 @@ describe('Message Operations', () => {
       );
     });
 
+    it.each([true, false, undefined])(
+      'uses the independent retention period for isTemporary=%s',
+      async (isTemporary) => {
+        mockCtx.isTemporary = isTemporary;
+        mockCtx.interfaceConfig = {
+          temporaryChatRetention: 1,
+          generalChatRetention: 2160,
+          retentionMode: RetentionMode.ALL,
+        };
+        const now = Date.now();
+        const result = await saveMessage(mockCtx, mockMessageData);
+        const expectedHours = isTemporary === true ? 1 : 2160;
+
+        expect(result?.isTemporary).toBe(isTemporary === true);
+        expect(result?.expiredAt?.getTime()).toBeGreaterThanOrEqual(now + expectedHours * 3600000);
+        expect(result?.expiredAt?.getTime()).toBeLessThan(now + expectedHours * 3600000 + 5000);
+      },
+    );
+
+    it('atomically assigns general retention when inserting without a chat type', async () => {
+      mockCtx.isTemporary = undefined;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 1,
+        generalChatRetention: 2160,
+        retentionMode: RetentionMode.ALL,
+      };
+      const followupWrite = jest
+        .spyOn(Message, 'updateOne')
+        .mockRejectedValue(new Error('offline'));
+
+      const result = await saveMessage(mockCtx, mockMessageData);
+
+      expect(result?.isTemporary).toBe(false);
+      expect(result?.expiredAt).toBeInstanceOf(Date);
+      expect(followupWrite).not.toHaveBeenCalled();
+    });
+
+    it('ignores caller-supplied retention fields', async () => {
+      mockCtx.isTemporary = undefined;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 1,
+        generalChatRetention: 2160,
+        retentionMode: RetentionMode.ALL,
+      };
+      const suppliedExpiration = new Date('2099-01-01T00:00:00.000Z');
+
+      const result = await saveMessage(mockCtx, {
+        ...mockMessageData,
+        isTemporary: true,
+        expiredAt: suppliedExpiration,
+      });
+
+      expect(result?.isTemporary).toBe(false);
+      expect(result?.expiredAt).not.toEqual(suppliedExpiration);
+    });
+
+    it.each([true, false])(
+      'preserves the stored deadline when chat type %s is omitted',
+      async (isTemporary) => {
+        mockCtx.isTemporary = isTemporary;
+        mockCtx.interfaceConfig = {
+          temporaryChatRetention: 1,
+          generalChatRetention: 2160,
+          retentionMode: RetentionMode.ALL,
+        };
+        const first = await saveMessage(mockCtx, mockMessageData);
+        mockCtx.isTemporary = undefined;
+        const second = await saveMessage(mockCtx, { ...mockMessageData });
+        expect(second?.isTemporary).toBe(isTemporary);
+        expect(second?.expiredAt).toEqual(first?.expiredAt);
+      },
+    );
+
+    it('preserves an explicitly inherited deadline with separate retention periods', async () => {
+      mockCtx.isTemporary = false;
+      mockCtx.expiredAt = new Date(Date.now() + 60000);
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 1,
+        generalChatRetention: 2160,
+        retentionMode: RetentionMode.ALL,
+      };
+      const result = await saveMessage(mockCtx, mockMessageData);
+      expect(result?.expiredAt).toEqual(mockCtx.expiredAt);
+    });
+
     it('should set expiredAt for non-temporary message when retentionMode is ALL', async () => {
       mockCtx.isTemporary = false;
       mockCtx.interfaceConfig = {
@@ -2073,6 +4731,30 @@ describe('Message Operations', () => {
       };
       const result = await saveMessage(mockCtx, mockMessageData);
       expect(result?.expiredAt).toBeNull();
+    });
+
+    it('should force temporary message and set expiredAt when retentionMode is EPHEMERAL even if isTemporary is false', async () => {
+      mockCtx.isTemporary = false;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 24,
+        retentionMode: RetentionMode.EPHEMERAL,
+      };
+      const result = await saveMessage(mockCtx, mockMessageData);
+      expect(result?.isTemporary).toBe(true);
+      expect(result?.expiredAt).toBeDefined();
+      expect(result?.expiredAt).toBeInstanceOf(Date);
+    });
+
+    it('should force temporary message when retentionMode is EPHEMERAL and isTemporary is omitted', async () => {
+      mockCtx.isTemporary = undefined;
+      mockCtx.interfaceConfig = {
+        temporaryChatRetention: 24,
+        retentionMode: RetentionMode.EPHEMERAL,
+      };
+      const result = await saveMessage(mockCtx, mockMessageData);
+      expect(result?.isTemporary).toBe(true);
+      expect(result?.expiredAt).toBeDefined();
+      expect(result?.expiredAt).toBeInstanceOf(Date);
     });
 
     it('should handle missing config gracefully', async () => {
@@ -2558,6 +5240,33 @@ describe('Message Operations', () => {
   });
 
   describe('tenantId stripping', () => {
+    it('merges provenance within the active tenant context', async () => {
+      const messageId = uuidv4();
+      const conversationId = uuidv4();
+
+      await tenantStorage.run({ tenantId: 'tenant-a' }, async () => {
+        await saveMessage(
+          { userId: 'user123' },
+          { messageId, conversationId, text: 'Original', userSubmittedPaths: ['/text'] },
+        );
+        await saveMessage(
+          { userId: 'user123' },
+          {
+            messageId,
+            conversationId,
+            text: 'Updated',
+            userSubmittedPaths: ['/content/0/text'],
+          },
+        );
+      });
+
+      const doc = await runAsSystem(async () => Message.findOne({ messageId }).lean());
+      expect(doc?.tenantId).toBe('tenant-a');
+      expect(doc?.text).toBe('Updated');
+      expect(doc?.userSubmittedPaths).toEqual(expect.arrayContaining(['/text', '/content/0/text']));
+      expect(doc?.userSubmittedPaths).toHaveLength(2);
+    });
+
     it('saveMessage should not write caller-supplied tenantId to the document', async () => {
       const messageId = uuidv4();
       const conversationId = uuidv4();
@@ -2611,23 +5320,6 @@ describe('Message Operations', () => {
       expect(doc?.tenantId).toBe('real-tenant');
     });
 
-    it('recordMessage should not write caller-supplied tenantId to the document', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
-      await recordMessage({
-        user: 'user123',
-        messageId,
-        conversationId,
-        text: 'Record tenant test',
-        tenantId: 'malicious-tenant',
-      });
-
-      const doc = await Message.findOne({ messageId }).lean();
-      expect(doc).not.toBeNull();
-      expect(doc?.text).toBe('Record tenant test');
-      expect(doc?.tenantId).toBeUndefined();
-    });
-
     it('updateMessage should not write caller-supplied tenantId to the document', async () => {
       const messageId = uuidv4();
       const conversationId = uuidv4();
@@ -2665,6 +5357,39 @@ describe('Message Operations', () => {
         },
       });
     };
+
+    it('keeps expired receipt replay private while denying public body reads', async () => {
+      const conversationId = uuidv4();
+      await createTaskInput(conversationId);
+      await recordSubagentTaskControlReceipt({
+        userId: 'user123',
+        conversationId,
+        taskId: 'task-1',
+        receipt: {
+          invocationId: 'expired-read',
+          fingerprint: 'private',
+          controlId: 'control',
+          action: 'steer',
+          status: 'accepted',
+          message: 'retained body',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const identity = {
+        userId: 'user123',
+        conversationId,
+        taskId: 'task-1',
+        invocationId: 'expired-read',
+      };
+      expect(await getSubagentTaskControlReceipt({ ...identity, activeOnly: true })).not.toBeNull();
+      await Message.updateOne(
+        { user: 'user123', conversationId, messageId: 'task-1:user' },
+        { $set: { expiredAt: new Date(Date.now() - 1000) } },
+      );
+      expect(await getSubagentTaskControlReceipt({ ...identity, activeOnly: true })).toBeNull();
+      expect(await getSubagentTaskControlReceipt(identity)).not.toBeNull();
+    });
 
     it('advances one invocation monotonically and enforces ownership', async () => {
       const conversationId = uuidv4();
@@ -3521,5 +6246,175 @@ describe('Message Operations', () => {
         }),
       ).resolves.toEqual({ status: 'not_found' });
     });
+  });
+});
+
+describe('receipt-backed claim release before projection', () => {
+  it('allows a missing message only when the receipt owner explicitly opts in', async () => {
+    const input = {
+      userId: new mongoose.Types.ObjectId().toString(),
+      conversationId: 'missing-conversation',
+      messageId: 'missing-parent',
+      kind: 'wakeup' as const,
+      claimId: 'batch-root',
+    };
+    await expect(releaseBackgroundToolResultClaims(input)).resolves.toBe(false);
+    await expect(
+      releaseBackgroundToolResultClaims({ ...input, allowMissingMessage: true }),
+    ).resolves.toBe(true);
+  });
+});
+
+describe('receipt batch projection epochs', () => {
+  it('does not let delayed cleanup remove a successor claim on the same logical request', async () => {
+    await Message.create({
+      messageId: 'epoch-parent',
+      conversationId: 'epoch-conversation',
+      user: 'epoch-owner',
+      isCreatedByUser: false,
+      unfinished: false,
+      content: [
+        {
+          type: 'tool_call',
+          tool_call: {
+            id: 'epoch-call',
+            output: 'done',
+            backgroundTask: {
+              taskId: 'epoch-task',
+              toolName: 'tool',
+              status: 'completed',
+              completionWakeup: true,
+              completionReceipt: true,
+            },
+          },
+        },
+      ],
+    });
+    const input = {
+      userId: 'epoch-owner',
+      conversationId: 'epoch-conversation',
+      messageId: 'epoch-parent',
+      taskId: 'epoch-task',
+      kind: 'wakeup' as const,
+      claimId: 'logical-root',
+      limit: 1,
+    };
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'old' })).status).toBe(
+      'acquired',
+    );
+    let pause: () => void = () => undefined;
+    let resume: () => void = () => undefined;
+    const paused = new Promise<void>((resolve) => {
+      pause = resolve;
+    });
+    const barrier = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const update = Message.findOneAndUpdate.bind(Message);
+    const oldCleanup = jest.spyOn(Message, 'findOneAndUpdate').mockImplementationOnce((...args) => {
+      const query = update(...args);
+      const execute = query.exec.bind(query);
+      jest.spyOn(query, 'exec').mockImplementationOnce(async () => {
+        pause();
+        await barrier;
+        return execute();
+      });
+      return query;
+    });
+    const predecessor = releaseBackgroundToolResultClaims({ ...input, batchId: 'old' });
+    await paused;
+    expect(await releaseBackgroundToolResultClaims({ ...input, batchId: 'old' })).toBe(true);
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'new' })).status).toBe(
+      'acquired',
+    );
+    resume();
+    expect(await predecessor).toBe(true);
+    oldCleanup.mockRestore();
+    expect((await claimBackgroundToolResults({ ...input, batchId: 'new' })).status).toBe(
+      'acquired',
+    );
+    expect(await claimBackgroundToolResults({ ...input, batchId: 'old' })).toMatchObject({
+      status: 'claimed',
+      claim: { batchId: 'new' },
+    });
+  });
+});
+
+describe('disconnect snapshot writes', () => {
+  const ctx = { userId: 'owner' };
+  const snapshot = () => ({
+    messageId: uuidv4(),
+    conversationId: uuidv4(),
+    text: 'partial',
+    unfinished: true,
+    isCreatedByUser: false,
+  });
+
+  it.each([false, true, undefined])(
+    '@scenario:preserve-existing keeps an existing response with unfinished=%s',
+    async (unfinished) => {
+      const partial = snapshot();
+      await saveMessage(ctx, { ...partial, text: 'terminal', unfinished });
+      expect(await saveMessage(ctx, partial, { snapshot: 'insert' })).toBeNull();
+      expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+        text: 'terminal',
+      });
+    },
+  );
+
+  it.each(['owned', 'legacy', 'different generation', 'newer revision'])(
+    '@scenario:snapshot-owner settles only its recorded Mongo revision (%s)',
+    async (variant) => {
+      const partial = snapshot();
+      const owner = { streamId: 'stream', createdAt: 123 };
+      await saveMessage(ctx, partial, {
+        snapshot: 'insert',
+        ...(variant !== 'legacy' && { snapshotOwner: owner }),
+      });
+      if (variant === 'newer revision') await saveMessage(ctx, { ...partial, text: 'changed' });
+      const finalized = await createMessageMethods(mongoose).settleCompactionSnapshot(
+        { ...ctx, ...partial, ...owner, createdAt: variant === 'different generation' ? 124 : 123 },
+        () => [{ type: 'error', error: 'interrupted' }],
+      );
+      expect(finalized).toBe(variant === 'owned');
+      expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+        unfinished: variant !== 'owned',
+        error: variant === 'owned',
+      });
+    },
+  );
+
+  it('@scenario:refresh-owned refreshes its own revision until a stopped response replaces it', async () => {
+    const partial = snapshot();
+    const first = await saveMessage(ctx, partial, { snapshot: 'insert' });
+    expect(first).toMatchObject({ text: 'partial', __v: 0 });
+    const second = await saveMessage(
+      ctx,
+      { ...partial, text: 'more' },
+      {
+        snapshot: { id: String(first?._id), version: first?.__v ?? 0 },
+      },
+    );
+    expect(second).toMatchObject({ text: 'more', __v: 1 });
+    await saveMessage(ctx, { ...partial, text: 'stopped' });
+    expect(
+      await saveMessage(ctx, partial, {
+        snapshot: { id: String(second?._id), version: second?.__v ?? 0 },
+      }),
+    ).toBeNull();
+    expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject({
+      text: 'stopped',
+    });
+  });
+
+  it('@scenario:promote promotes a partial compaction once and preserves a terminal winner', async () => {
+    const partial = snapshot();
+    await saveMessage(ctx, partial);
+    const terminal = { ...partial, unfinished: false, text: 'promoted' };
+    expect(await saveMessage(ctx, terminal, { snapshot: 'promote' })).toMatchObject(terminal);
+    expect(
+      await saveMessage(ctx, { ...terminal, text: 'stale' }, { snapshot: 'promote' }),
+    ).toBeNull();
+    expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject(terminal);
   });
 });

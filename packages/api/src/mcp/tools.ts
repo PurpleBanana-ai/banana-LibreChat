@@ -1,24 +1,85 @@
 import { logger } from '@librechat/data-schemas';
+import { ToolMessage } from '@librechat/agents/langchain/messages';
+import { DynamicStructuredTool } from '@librechat/agents/langchain/tools';
+import { patchConfig, pickRunnableConfigKeys } from '@langchain/core/runnables';
+import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
 import {
   Constants,
   buildServerNameAliases,
   normalizeServerName,
   stripServerNamePrefixes,
 } from 'librechat-data-provider';
+import type { JsonSchemaType, SubagentExecutionContext } from '@librechat/agents';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { JsonSchemaType } from '@librechat/agents';
 import type { LCAvailableTools, LCFunctionTool, ParsedServerConfig } from './types';
+import type { MCPClientCapabilityProfile } from './capabilities';
+import { assertToolApprovalExecution, withToolApprovalTransport } from '~/tools/approval';
 import { canUseAppConnection, requiresEphemeralUserConnection } from './utils';
-import { getMCPAppToolsPublicationGeneration } from './toolsChanged';
 import { normalizeJsonSchema, resolveJsonSchemaRefs } from './zod';
+import { STANDARD_MCP_CAPABILITY_PROFILE } from './capabilities';
+import { getMCPToolCatalogGeneration } from './toolsChanged';
+import { isMCPToolResultError } from './status';
+import { isToolHiddenFromModel } from './apps';
 
-export type MCPToolInput = Pick<Tool, 'name' | 'description'> & Partial<Pick<Tool, 'inputSchema'>>;
+type DynamicStructuredToolFields = ConstructorParameters<typeof DynamicStructuredTool>[0];
+type DynamicStructuredToolFunction = DynamicStructuredToolFields['func'];
+
+export function createMCPStructuredTool(
+  func: (
+    input: Parameters<DynamicStructuredToolFunction>[0],
+    config?: Parameters<DynamicStructuredToolFunction>[2],
+  ) => ReturnType<DynamicStructuredToolFunction>,
+  fields: Omit<DynamicStructuredToolFields, 'func'>,
+): DynamicStructuredTool<unknown> {
+  const tool = new DynamicStructuredTool({
+    ...fields,
+    description: fields.description || `${fields.name} tool`,
+    func: async (input, runManager, config) => {
+      const invocation = config as typeof config & {
+        toolCall?: { id?: string };
+        configurable?: { __librechatBackgroundToolInvocation?: boolean };
+        metadata?: {
+          executingAgentId?: string;
+          activeAgentId?: string;
+          agentId?: string;
+          executionContext?: SubagentExecutionContext;
+        };
+      };
+      const approvalInvocation = await assertToolApprovalExecution(tool, invocation);
+      const childConfig = patchConfig(config, { callbacks: runManager?.getChild() });
+      const result = await AsyncLocalStorageProviderSingleton.runWithConfig(
+        pickRunnableConfigKeys(childConfig),
+        () =>
+          withToolApprovalTransport(invocation, () => func(input, childConfig), approvalInvocation),
+      );
+      if (Array.isArray(result) && result.length === 2 && isMCPToolResultError(result)) {
+        return [
+          new ToolMessage({
+            content: result[0],
+            artifact: result[1],
+            status: 'error',
+            tool_call_id: invocation?.toolCall?.id ?? '',
+            name: fields.name,
+          }),
+          result[1],
+        ];
+      }
+      return result;
+    },
+  });
+  return tool;
+}
+
+/** `_meta` carries the MCP Apps `ui.visibility` used to hide app-only tools from the model. */
+export type MCPToolInput = Pick<Tool, 'name' | 'description'> &
+  Partial<Pick<Tool, 'inputSchema' | '_meta'>>;
 
 export interface MCPToolCacheDeps {
   getCachedTools: (options?: {
     userId?: string;
     serverName?: string;
     configGeneration?: string;
+    allowLegacyMigration?: boolean;
   }) => Promise<LCAvailableTools | null>;
   updateCachedGlobalTools?: (
     update: (tools: LCAvailableTools) => LCAvailableTools,
@@ -59,6 +120,7 @@ export interface MCPToolCacheService {
     serverConfig?: ParsedServerConfig;
     publicationGeneration?: string;
     publicationRevision?: string;
+    capabilityProfile?: MCPClientCapabilityProfile;
   }) => Promise<LCAvailableTools | null>;
   syncStaticTools: (staticTools: LCAvailableTools) => Promise<void>;
   mergeAppTools: (appTools: LCAvailableTools, staticTools: LCAvailableTools) => Promise<void>;
@@ -75,12 +137,46 @@ export interface MCPToolCacheService {
     serverConfig?: ParsedServerConfig;
     publicationGeneration?: string;
     publicationRevision?: string;
+    capabilityProfile?: MCPClientCapabilityProfile;
   }) => Promise<void>;
   getMCPServerTools: (
     userId: string,
     serverName: string,
     serverConfig?: ParsedServerConfig,
+    capabilityProfile?: MCPClientCapabilityProfile,
   ) => Promise<LCAvailableTools | null>;
+}
+
+/** Converts an MCP tools/list response into LibreChat's server-qualified catalog format. */
+export function formatMCPServerTools(serverName: string, tools: MCPToolInput[]): LCAvailableTools {
+  const serverTools: LCAvailableTools = {};
+  const keyServerName = normalizeServerName(serverName);
+  const keyToolNames = stripServerNamePrefixes(
+    tools.map((tool) => tool.name),
+    keyServerName,
+  );
+  for (const tool of tools) {
+    if (isToolHiddenFromModel(tool)) {
+      continue;
+    }
+    const keyToolName = keyToolNames.get(tool.name) ?? tool.name;
+    const name = `${keyToolName}${Constants.mcp_delimiter}${keyServerName}`;
+    const entry: LCFunctionTool = {
+      type: 'function',
+      ['function']: {
+        name,
+        description: tool.description ?? '',
+        parameters: tool.inputSchema
+          ? (normalizeJsonSchema(resolveJsonSchemaRefs(tool.inputSchema)) as JsonSchemaType)
+          : ({ type: 'object', properties: {} } as JsonSchemaType),
+      },
+    };
+    if (keyToolName !== tool.name) {
+      entry.serverToolName = tool.name;
+    }
+    serverTools[name] = entry;
+  }
+  return serverTools;
 }
 
 interface AppServerBoundary {
@@ -218,57 +314,33 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
     serverConfig?: ParsedServerConfig;
     publicationGeneration?: string;
     publicationRevision?: string;
+    capabilityProfile?: MCPClientCapabilityProfile;
   }): Promise<LCAvailableTools | null> {
     const { userId, serverName, tools, serverConfig, publicationGeneration, publicationRevision } =
       params;
+    const capabilityProfile = params.capabilityProfile ?? STANDARD_MCP_CAPABILITY_PROFILE;
     try {
-      const serverTools: LCAvailableTools = {};
-      const mcpDelimiter = Constants.mcp_delimiter;
-
       if (tools == null) {
         logger.debug('[MCP Cache] No tools to update');
-        return serverTools;
+        return {};
       }
-
-      /** Cache keys are MODEL-FACING: they become builder tool ids, agent.tools
-       *  entries, tool_options keys, and definition names, and must equal the
-       *  runtime instance name (`createToolInstance` in MCP.js), which embeds
-       *  `normalizeServerName(serverName)`. The cache STORE itself stays keyed
-       *  by the raw config name. */
-      const keyServerName = normalizeServerName(serverName);
-      const keyToolNames = stripServerNamePrefixes(
-        tools.map((tool) => tool.name),
-        keyServerName,
-      );
-      for (const tool of tools) {
-        const keyToolName = keyToolNames.get(tool.name) ?? tool.name;
-        const name = `${keyToolName}${mcpDelimiter}${keyServerName}`;
-        const entry: LCFunctionTool = {
-          type: 'function',
-          ['function']: {
-            name,
-            description: tool.description ?? '',
-            parameters: tool.inputSchema
-              ? (normalizeJsonSchema(resolveJsonSchemaRefs(tool.inputSchema)) as JsonSchemaType)
-              : ({ type: 'object', properties: {} } as JsonSchemaType),
-          },
-        };
-        if (keyToolName !== tool.name) {
-          entry.serverToolName = tool.name;
-        }
-        serverTools[name] = entry;
-      }
+      /** Cache keys are model-facing and must match runtime tool instance names. */
+      const serverTools = formatMCPServerTools(serverName, tools);
 
       const resolvedConfig = await resolveCacheConfig(userId, serverName, serverConfig);
       const configGeneration = resolvedConfig
-        ? getMCPAppToolsPublicationGeneration(resolvedConfig)
+        ? getMCPToolCatalogGeneration(resolvedConfig, capabilityProfile)
         : undefined;
       if (resolvedConfig && requiresEphemeralUserConnection(resolvedConfig)) {
         logger.debug(`[MCP Cache] Built ${tools.length} request-scoped tool(s) without caching`);
         return serverTools;
       }
 
-      if (userId && !(await isAppSharedConfig(serverName, resolvedConfig))) {
+      if (
+        userId &&
+        (capabilityProfile !== STANDARD_MCP_CAPABILITY_PROFILE ||
+          !(await isAppSharedConfig(serverName, resolvedConfig)))
+      ) {
         if (setCachedToolsIfCurrent) {
           if (!publicationGeneration || !configGeneration) {
             logger.debug('[MCP Cache] Skipped unfenced or unaddressed tool publication');
@@ -339,7 +411,10 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
           .filter(([, config]) => config.toolFunctions != null)
           .map(async ([serverName, config]) => {
             const serverTools = getAppServerSlice(appTools, serverName, boundaries);
-            const configGeneration = getMCPAppToolsPublicationGeneration(config);
+            const configGeneration = getMCPToolCatalogGeneration(
+              config,
+              STANDARD_MCP_CAPABILITY_PROFILE,
+            );
             await setCachedAppServerTools(serverName, configGeneration, serverTools);
           }),
       );
@@ -376,7 +451,9 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
       let configGeneration = publicationGeneration;
       if (!configGeneration) {
         const config = await resolveCacheConfig(undefined, serverName);
-        configGeneration = config ? getMCPAppToolsPublicationGeneration(config) : undefined;
+        configGeneration = config
+          ? getMCPToolCatalogGeneration(config, STANDARD_MCP_CAPABILITY_PROFILE)
+          : undefined;
       }
       /** Discarding a publication is warned, not debugged: #14857 was invisible for a release
        * because the only trace of a dropped app catalog was a debug line no deployment runs.
@@ -427,6 +504,7 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
     serverConfig?: ParsedServerConfig;
     publicationGeneration?: string;
     publicationRevision?: string;
+    capabilityProfile?: MCPClientCapabilityProfile;
   }): Promise<void> {
     const {
       userId,
@@ -435,18 +513,22 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
       serverConfig,
       publicationGeneration,
       publicationRevision,
+      capabilityProfile = STANDARD_MCP_CAPABILITY_PROFILE,
     } = params;
     try {
       const count = Object.keys(serverTools).length;
       const resolvedConfig = await resolveCacheConfig(userId, serverName, serverConfig);
       const configGeneration = resolvedConfig
-        ? getMCPAppToolsPublicationGeneration(resolvedConfig)
+        ? getMCPToolCatalogGeneration(resolvedConfig, capabilityProfile)
         : undefined;
       if (resolvedConfig && requiresEphemeralUserConnection(resolvedConfig)) {
         logger.debug(`[MCP Cache] Skipped caching ${count} request-scoped tool(s)`);
         return;
       }
-      if (await isAppSharedConfig(serverName, resolvedConfig)) {
+      if (
+        capabilityProfile === STANDARD_MCP_CAPABILITY_PROFILE &&
+        (await isAppSharedConfig(serverName, resolvedConfig))
+      ) {
         const appConfigGeneration =
           userId == null
             ? (publicationGeneration ?? configGeneration)
@@ -530,17 +612,21 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
     userId: string,
     serverName: string,
     serverConfig?: ParsedServerConfig,
+    capabilityProfile: MCPClientCapabilityProfile = STANDARD_MCP_CAPABILITY_PROFILE,
   ): Promise<LCAvailableTools | null> {
     const resolvedConfig = await resolveCacheConfig(userId, serverName, serverConfig);
     if (resolvedConfig && requiresEphemeralUserConnection(resolvedConfig)) {
       return null;
     }
     try {
-      if (await isAppSharedConfig(serverName, resolvedConfig)) {
+      if (
+        capabilityProfile === STANDARD_MCP_CAPABILITY_PROFILE &&
+        (await isAppSharedConfig(serverName, resolvedConfig))
+      ) {
         if (!resolvedConfig) {
           return null;
         }
-        const configGeneration = getMCPAppToolsPublicationGeneration(resolvedConfig);
+        const configGeneration = getMCPToolCatalogGeneration(resolvedConfig, capabilityProfile);
         const serverTools = await getCachedAppServerTools(serverName, configGeneration);
         if (serverTools == null) {
           return null;
@@ -548,9 +634,15 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
         return normalizeCachedToolKeys(serverTools, serverName);
       }
       const configGeneration = resolvedConfig
-        ? getMCPAppToolsPublicationGeneration(resolvedConfig)
+        ? getMCPToolCatalogGeneration(resolvedConfig, capabilityProfile)
         : undefined;
-      const cached = (await getCachedTools({ userId, serverName, configGeneration })) ?? null;
+      const cached =
+        (await getCachedTools({
+          userId,
+          serverName,
+          configGeneration,
+          allowLegacyMigration: false,
+        })) ?? null;
       if (!cached) {
         return null;
       }

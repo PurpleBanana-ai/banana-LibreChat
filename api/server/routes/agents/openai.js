@@ -20,17 +20,21 @@
  */
 const express = require('express');
 const {
+  reportLocatorTraversalFailure,
   createAgentEventBindingHandlers,
   createAgentTriggerIngressHandlers,
   createMessageFilterPii,
-  isEnabled,
 } = require('@librechat/api');
 const {
   OpenAIChatCompletionController,
   ListModelsController,
   GetModelController,
 } = require('~/server/controllers/agents/openai');
-const { agentEventUserLimiter, configMiddleware } = require('~/server/middleware');
+const {
+  configMiddleware,
+  agentEventUserLimiter,
+  requireTermsAcceptance,
+} = require('~/server/middleware');
 const {
   enqueueAgentTrigger,
   getAgentTriggerDeliveryStatus,
@@ -56,11 +60,11 @@ const eventBindingHandlers = createAgentEventBindingHandlers({
   getMessage: db.getMessage,
   deleteConvos: db.deleteConvos,
   reserveThread: db.reserveSubagentThread,
-  enabled: () => isEnabled(process.env.ENABLE_AGENT_EVENT_CHILD_TURNS),
 });
 
 router.use(preAuthTenantMiddleware);
 router.use(requireRemoteAgentAuth);
+router.use(requireTermsAcceptance);
 router.use(configMiddleware);
 router.use(checkRemoteAgentsFeature);
 
@@ -84,7 +88,10 @@ router.post(
 router.post(
   '/events',
   agentEventUserLimiter,
-  createMessageFilterPii({ getConfig: (req) => req.config?.messageFilter?.pii }),
+  createMessageFilterPii({
+    onTraversalFailure: reportLocatorTraversalFailure,
+    getConfig: (req) => req.config?.messageFilter?.pii,
+  }),
   eventBindingHandlers.resolve,
   checkAgentTriggerPermission,
   eventHandlers.enqueueEvent,

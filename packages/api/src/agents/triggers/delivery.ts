@@ -1,16 +1,31 @@
 import { createHash } from 'node:crypto';
 import type { AgentTriggerEnvelope } from './envelope';
 import { getAgentTriggerIdempotencyKey, parseAgentTriggerEnvelope } from './envelope';
+import { SUBSCRIPTION_SOURCE } from '~/agents/authority/context';
 
 export const MAX_AGENT_TRIGGER_ENVELOPE_BYTES: number = 1024 * 1024;
 export const AGENT_TRIGGER_COALESCE_WINDOW_MS = 750;
-export const MAX_AGENT_TRIGGER_BATCH_SIZE = 8;
 export const MAX_AGENT_TRIGGER_BATCH_BYTES: number = 512 * 1024;
+/** Longest window a trusted caller may gather deliveries over: one hour. */
+export const MAX_AGENT_TRIGGER_WINDOW_MS: number = 60 * 60 * 1000;
 
 export interface AgentTriggerCoalesceOptions {
   /** Source-defined compatibility class. The host additionally scopes this to
    *  the authenticated binding, source, principal, and ordering lane. */
   key: string;
+}
+
+/**
+ * Gathers an event subscription's deliveries into one dispatch. The first delivery of a lane
+ * under a key waits `ms`; each later one enqueued on the same lane under the same key before
+ * that moment joins it, and the window is not extended. A delivery that finds the batch full,
+ * dispatched or closed starts the next one.
+ */
+export interface AgentTriggerWindowOptions {
+  /** What the gathered deliveries share. The host adds the principal, source, mode and target. */
+  key: string;
+  /** How long the first delivery waits, in milliseconds. */
+  ms: number;
 }
 
 export interface AgentTriggerEnqueueOptions {
@@ -21,6 +36,14 @@ export interface AgentTriggerEnqueueOptions {
   /** Opt-in only for observational bound-child continuations. Actionable,
    *  fenced, approval, HITL, and control deliveries must remain individual. */
   coalesce?: AgentTriggerCoalesceOptions;
+  /** In-process callers only, for the deliveries an event subscription matched. No request
+   *  field sets it: an outside sender's bound events use `coalesce`. */
+  window?: AgentTriggerWindowOptions;
+  /** Server-owned capability fence. Deliveries carrying this marker remain
+   * invisible to older workers during a rolling deployment. */
+  requiredWorkerCapability?: string;
+  /** Private liveness lease for process-owned work behind a capability fence. */
+  producerLeaseUntil?: Date;
 }
 
 export interface PreparedAgentTriggerDelivery {
@@ -38,6 +61,8 @@ export interface PreparedAgentTriggerDelivery {
   /** Persisted rollout marker: keep this bound actor lane queued until the
    *  admitted child turn records an authoritative terminal outcome. */
   awaitTerminalHandling?: boolean;
+  requiredWorkerCapability?: string;
+  producerLeaseUntil?: Date;
 }
 
 export class AgentTriggerDeliveryError extends TypeError {
@@ -76,6 +101,16 @@ function requireAvailableAt(value: Date | undefined): Date {
   return new Date(availableAt);
 }
 
+function optionalDate(value: Date | undefined, field: string): Date | undefined {
+  if (value == null) {
+    return;
+  }
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new AgentTriggerDeliveryError(`${field} must be a valid Date`);
+  }
+  return new Date(value);
+}
+
 function coalescingIdentity(
   envelope: AgentTriggerEnvelope,
   options: AgentTriggerCoalesceOptions | undefined,
@@ -105,6 +140,47 @@ function coalescingIdentity(
     envelope.target.conversationId,
     envelope.target.bindingId,
     envelope.target.sourceKeyId,
+    key,
+  ])}`;
+}
+
+function windowIdentity(
+  envelope: AgentTriggerEnvelope,
+  options: AgentTriggerWindowOptions | undefined,
+): string | undefined {
+  if (options == null) {
+    return undefined;
+  }
+  const key = options.key.trim();
+  if (key.length === 0 || key.length > 128) {
+    throw new AgentTriggerDeliveryError('window.key must contain between 1 and 128 characters');
+  }
+  if (
+    !Number.isSafeInteger(options.ms) ||
+    options.ms <= 0 ||
+    options.ms > MAX_AGENT_TRIGGER_WINDOW_MS
+  ) {
+    throw new AgentTriggerDeliveryError(
+      `window.ms must be an integer between 1 and ${MAX_AGENT_TRIGGER_WINDOW_MS}`,
+    );
+  }
+  if (
+    envelope.event.source.type !== SUBSCRIPTION_SOURCE ||
+    envelope.mode === 'steer' ||
+    (envelope.mode === 'continue' && envelope.target.bindingId != null)
+  ) {
+    throw new AgentTriggerDeliveryError(
+      'A window is supported only for the deliveries an event subscription matched',
+    );
+  }
+  return `trigger_window_${digest([
+    envelope.principal.tenantId ?? '',
+    envelope.principal.userId,
+    envelope.event.source.type,
+    envelope.event.source.id,
+    envelope.mode,
+    envelope.target.agentId,
+    envelope.mode === 'continue' ? envelope.target.conversationId : '',
     key,
   ])}`;
 }
@@ -156,6 +232,10 @@ export function prepareAgentTriggerDelivery(
   // a fresh request trace without weakening content-conflict detection.
   const { requestId: _requestId, receivedAt: _receivedAt, ...durableIdentity } = envelope;
   const requestedAvailableAt = requireAvailableAt(options.availableAt);
+  const producerLeaseUntil = optionalDate(options.producerLeaseUntil, 'producerLeaseUntil');
+  if (producerLeaseUntil != null && options.requiredWorkerCapability == null) {
+    throw new AgentTriggerDeliveryError('producerLeaseUntil requires a capability-fenced delivery');
+  }
   if (
     envelope.expectedAction != null &&
     (envelope.mode !== 'continue' ||
@@ -166,7 +246,11 @@ export function prepareAgentTriggerDelivery(
       'Expected actions require an authenticated bound-child continue event',
     );
   }
-  const coalesceKey = coalescingIdentity(envelope, options.coalesce);
+  if (options.coalesce != null && options.window != null) {
+    throw new AgentTriggerDeliveryError('A delivery is coalesced or windowed, never both');
+  }
+  const windowKey = windowIdentity(envelope, options.window);
+  const coalesceKey = windowKey ?? coalescingIdentity(envelope, options.coalesce);
   if (coalesceKey != null && envelope.expectedAction != null) {
     throw new AgentTriggerDeliveryError('Expected actions cannot be coalesced');
   }
@@ -178,7 +262,9 @@ export function prepareAgentTriggerDelivery(
   const coalesceUntil =
     coalesceKey == null
       ? undefined
-      : new Date(requestedAvailableAt.getTime() + AGENT_TRIGGER_COALESCE_WINDOW_MS);
+      : new Date(
+          requestedAvailableAt.getTime() + (options.window?.ms ?? AGENT_TRIGGER_COALESCE_WINDOW_MS),
+        );
   return {
     deliveryKey: getAgentTriggerIdempotencyKey(envelope),
     fingerprint: digest(durableIdentity),
@@ -188,6 +274,10 @@ export function prepareAgentTriggerDelivery(
     ...(envelope.principal.tenantId != null && { tenantId: envelope.principal.tenantId }),
     availableAt: coalesceUntil ?? requestedAvailableAt,
     envelopeBytes: bytes,
+    ...(options.requiredWorkerCapability == null
+      ? {}
+      : { requiredWorkerCapability: options.requiredWorkerCapability }),
+    ...(producerLeaseUntil == null ? {} : { producerLeaseUntil }),
     ...(coalesceKey != null &&
       coalesceUntil != null && {
         coalesceKey,

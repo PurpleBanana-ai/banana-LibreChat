@@ -1,4 +1,8 @@
 import { logger } from '@librechat/data-schemas';
+import type {
+  IAgentEventActorContextMeta,
+  ICompactionSemanticIndexProjection,
+} from '@librechat/data-schemas';
 import type { Agents } from 'librechat-data-provider';
 import type {
   IJobStoreV2,
@@ -7,6 +11,7 @@ import type {
   SteerQueueItem,
 } from '~/stream/interfaces/IJobStore';
 import type { ActivityPhaseSnapshot } from '~/agents/activityPhases/runtime';
+import type { AuthoredSkillBinding } from '~/agents/authored';
 import {
   JobStatusTransitionDeadlineError,
   isPendingActionExpired,
@@ -29,11 +34,19 @@ export interface ApprovalLifecycleCallbacks {
 
 export interface ApprovalPauseOptions {
   discoveredTools?: string[];
+  authoredSkills?: AuthoredSkillBinding[];
   activityPhaseSnapshot?: ActivityPhaseSnapshot;
+  compactionSemanticIndex?: ICompactionSemanticIndexProjection;
+  /** Calibration and fading state at the pause; seeds the resumed run's pruner. */
+  contextMeta?: IAgentEventActorContextMeta;
   /** Generation identity observed by the interrupted run. */
+
   expectedCreatedAt?: number;
+  expectedProviderExecutionId?: string;
   /** Hold Stop/resume until the paused assistant row is durably unfinished. */
   persistencePending?: boolean;
+  /** Versioned pointer to the canonical signed Conversation suspension. */
+  agentEventSuspension?: import('~/agents/triggers/types').AgentEventSuspensionProjection;
 }
 
 export const PENDING_ACTION_EXPIRED_CODE = 'HITL_ACTION_EXPIRED';
@@ -97,6 +110,11 @@ export class ApprovalLifecycle {
     pendingAction: Agents.PendingAction,
     options: ApprovalPauseOptions = {},
   ): Promise<boolean> {
+    if (
+      options.expectedProviderExecutionId != null &&
+      this.store.providerGuardedStatusTransitions !== true
+    )
+      throw new Error('Provider-guarded approval transitions are unavailable');
     if (isPendingActionExpired({ pendingAction })) {
       throw new PendingActionExpiredError();
     }
@@ -111,6 +129,8 @@ export class ApprovalLifecycle {
     const expectedCreatedAt = options.expectedCreatedAt ?? job.createdAt;
     const discoveredTools = options.discoveredTools;
     const activityPhaseSnapshot = options.activityPhaseSnapshot;
+    const compactionSemanticIndex = options.compactionSemanticIndex;
+    const contextMeta = options.contextMeta;
     /** The normal receipt TTL matches a running job, but a review pause can
      * live for 24h or an explicit later expiry. The store extends every
      * receipt in the SAME CAS that closes running enqueues: a separate pass
@@ -141,9 +161,19 @@ export class ApprovalLifecycle {
           ...(discoveredTools != null && discoveredTools.length > 0
             ? { discoveredTools: [...discoveredTools] }
             : {}),
+          ...(options.authoredSkills != null ? { authoredSkills: options.authoredSkills } : {}),
           ...(activityPhaseSnapshot != null ? { activityPhaseSnapshot } : {}),
+          ...(compactionSemanticIndex != null ? { compactionSemanticIndex } : {}),
+          ...(contextMeta != null ? { contextMeta } : {}),
+          ...(options.agentEventSuspension != null
+            ? { agentEventSuspension: options.agentEventSuspension }
+            : {}),
         },
+        /** A re-pause with nothing persistable must not leave the previous
+         * segment's calibration and tier on the job for the next resume. */
+        ...(contextMeta == null ? { clear: ['contextMeta' as const] } : {}),
         expectCreatedAt: expectedCreatedAt,
+        expectProviderExecutionId: options.expectedProviderExecutionId,
         notAfterMs: pendingAction.expiresAt,
         steerReceiptTtlSeconds: pauseReceiptTtl,
       });
@@ -172,6 +202,7 @@ export class ApprovalLifecycle {
     streamId: string,
     expectedActionId: string,
     expectedCreatedAt?: number,
+    expectedProviderExecutionId?: string,
   ): Promise<boolean> {
     const job = await this.store.getJob(streamId);
     return (
@@ -179,6 +210,8 @@ export class ApprovalLifecycle {
       job.terminalPersistencePending === true &&
       job.pendingAction?.actionId === expectedActionId &&
       job.pendingActionId === pausePersistenceActionId(expectedActionId) &&
+      (expectedProviderExecutionId == null ||
+        job.providerExecutionId === expectedProviderExecutionId) &&
       (expectedCreatedAt == null || job.createdAt === expectedCreatedAt)
     );
   }
@@ -188,7 +221,10 @@ export class ApprovalLifecycle {
     streamId: string,
     expectedActionId: string,
     expectedCreatedAt?: number,
+    expectedProviderExecutionId?: string,
   ): Promise<boolean> {
+    if (expectedProviderExecutionId != null && this.store.providerGuardedStatusTransitions !== true)
+      throw new Error('Provider-guarded approval transitions are unavailable');
     return this.store.transitionStatus(streamId, {
       from: 'requires_action',
       to: 'requires_action',
@@ -199,6 +235,7 @@ export class ApprovalLifecycle {
       clear: ['terminalPersistenceStartedAt'],
       expectActionId: pausePersistenceActionId(expectedActionId),
       expectCreatedAt: expectedCreatedAt,
+      expectProviderExecutionId: expectedProviderExecutionId,
     });
   }
 
@@ -343,18 +380,26 @@ export class ApprovalLifecycle {
    *
    * The caller MUST treat `false` as "do not drive the run": only the `true`
    * winner may re-enter the agent.
+   * A durable dispatcher may reconcile its own preselected provider identity after
+   * a lost acknowledgement, but must still win that segment's provider-start CAS.
+   * `expectedProviderExecutionId` fences the paused segment as well as the action/epoch.
    */
   async resolve(
     streamId: string,
     expectedActionId?: string,
     resumePatch?: JobMetadataPatch,
     expectedCreatedAt?: number,
+    expectedProviderExecutionId?: string,
   ): Promise<boolean> {
+    if (expectedProviderExecutionId != null && this.store.providerGuardedStatusTransitions !== true)
+      throw new Error('Provider-guarded approval transitions are unavailable');
     const job = await this.waitForPausePersistence(streamId, expectedCreatedAt);
     if (
       !job ||
       job.status !== 'requires_action' ||
-      (expectedCreatedAt != null && job.createdAt !== expectedCreatedAt)
+      (expectedCreatedAt != null && job.createdAt !== expectedCreatedAt) ||
+      (expectedProviderExecutionId != null &&
+        job.providerExecutionId !== expectedProviderExecutionId)
     ) {
       return false;
     }
@@ -380,6 +425,10 @@ export class ApprovalLifecycle {
     const { steerQuotesCapable, ...ownerPatch } = resumePatch ?? {};
     const boundPatch = {
       ...ownerPatch,
+      preResumeProvenance: {
+        userSubmittedPaths: job.userSubmittedPaths ?? [],
+        userSubmittedMessageFieldPaths: job.userSubmittedMessageFieldPaths ?? [],
+      },
       ...(steerQuotesCapable === true &&
         typeof ownerPatch.providerExecutionId === 'string' && {
           steerQuotesExecutionId: ownerPatch.providerExecutionId,
@@ -388,7 +437,17 @@ export class ApprovalLifecycle {
     const resumed = await this.store.transitionStatus(streamId, {
       from: 'requires_action',
       to: 'running',
-      clear: ['pendingAction', 'pendingActionId'],
+      /** The old suspension marker must not survive into the resumed provider
+       * segment. If that segment re-pauses, its canonical successor is stored
+       * before a new marker is published; clearing here makes a terminal job
+       * in that gap unambiguously recoverable as an unpublished re-pause. */
+      clear: [
+        'pendingAction',
+        'pendingActionId',
+        'agentEventSuspension',
+        'providerExecutionStartedId',
+        'providerExecutionOwnerId',
+      ],
       // Refresh the liveness basis so a long-paused run isn't reaped as stale
       // immediately after resuming (cleanup keys off lastActiveAt).
       /** Ownership can move across replicas on resume. Owner-specific fields
@@ -397,6 +456,7 @@ export class ApprovalLifecycle {
       patch: { lastActiveAt: Date.now(), ...boundPatch },
       expectActionId: expectedActionId,
       expectCreatedAt: job.createdAt,
+      expectProviderExecutionId: expectedProviderExecutionId,
     });
     if (resumed) {
       this.callbacks.onResumed?.(streamId, job.createdAt);

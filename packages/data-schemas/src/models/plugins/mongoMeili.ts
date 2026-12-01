@@ -1,4 +1,5 @@
 import _ from 'lodash';
+import { randomUUID } from 'crypto';
 import { parseTextParts } from 'librechat-data-provider';
 import { MeiliSearch, MeiliSearchTimeOutError } from 'meilisearch';
 import type {
@@ -13,7 +14,16 @@ import type {
 import type { SearchResponse, SearchParams, Index, MeiliSearchErrorInfo } from 'meilisearch';
 import type { IConversation, IMessage } from '~/types';
 import { buildRetentionVisibilityFilter, legacyPermanentExpirationFilter } from '~/utils/retention';
+import { runAfterTransaction } from '~/utils/postCommit';
 import logger from '~/config/meiliLogger';
+
+/** Internal per-query bypass for writes to non-searchable bookkeeping fields. A WeakSet keeps
+ * this marker out of driver options and stored data. Other model middleware still runs. */
+const queriesWithoutMeiliIndexing = new WeakSet<object>();
+export function withoutMeiliIndexing<T extends object>(query: T): T {
+  queriesWithoutMeiliIndexing.add(query);
+  return query;
+}
 
 interface MongoMeiliOptions {
   host: string;
@@ -32,6 +42,7 @@ interface MeiliIndexable {
   _meiliIndex?: boolean;
   _meiliIndexAttempted?: boolean;
   _meiliIndexVersion?: string;
+  _meiliIndexSchemaVersion?: number;
   _meiliCleanupVersion?: number;
 }
 
@@ -48,6 +59,7 @@ interface _DocumentWithMeiliIndex extends Document {
   _meiliIndex?: boolean;
   _meiliIndexAttempted?: boolean;
   _meiliIndexVersion?: string;
+  _meiliIndexSchemaVersion?: number;
   _meiliCleanupVersion?: number;
   isTemporary?: boolean;
   expiredAt?: Date | null;
@@ -69,13 +81,14 @@ export interface SchemaWithMeiliMethods extends Model<DocumentWithMeiliIndex> {
     index: Index<MeiliIndexable>,
     documents: Array<Record<string, unknown>>,
   ): Promise<void>;
-  cleanupExcludedMeiliIndex(): Promise<void>;
+  cleanupExcludedMeiliIndex(scope?: { user: string; conversationId: string }): Promise<void>;
   cleanupMeiliIndex(
     index: Index<MeiliIndexable>,
     primaryKey: string,
     batchSize: number,
     delayMs: number,
   ): Promise<void>;
+  cleanupOwnerlessMeiliIndex(): Promise<void>;
   setMeiliIndexSettings(settings: Record<string, unknown>): Promise<unknown>;
   meiliSearch(
     q: string,
@@ -107,6 +120,9 @@ const getSyncConfig = () => ({
 const hasSchemaPath = (schema: Schema, path: string): boolean =>
   Object.prototype.hasOwnProperty.call(schema.obj, path);
 
+/** Bump when the indexed document shape or projection changes. */
+export const MEILI_INDEX_SCHEMA_VERSION = 1;
+
 const explicitTemporaryFlagKey = 'meiliExplicitTemporaryFlag';
 const previouslyIndexedFlagKey = 'meiliPreviouslyIndexed';
 const meiliCleanupVersion = 1;
@@ -114,6 +130,8 @@ const meiliRequestTimeoutMs = 10_000;
 const meiliWriteMaxAttempts = 3;
 const meiliRetryBaseDelayMs = 250;
 const meiliVersionReconcileMaxAttempts = 3;
+/** Matches documents indexed before `user` joined the projection. */
+const ownerlessFilter = 'user NOT EXISTS OR user IS NULL OR user IS EMPTY';
 const completeDetachedOperation: CallbackWithoutResultAndOptionalError = () => undefined;
 
 const retryDetachedMeiliWrite = async (
@@ -181,7 +199,16 @@ const buildIndexableQuery = (
   };
 };
 
-const buildExcludedIndexedQuery = (excludeFromIndexPath?: string): FilterQuery<unknown> | null => {
+/**
+ * Excluded documents that may still hold a Meili entry. The legacy branch matches a
+ * `_meiliCleanupVersion` that is absent or null, written as a null equality rather than
+ * `$exists: false` so `meili_excluded_legacy_cleanup_v4` can serve it: a partial index
+ * accepts null equality and rejects `$exists: false`, and the planner only reaches a
+ * partial index through a predicate that implies its filter.
+ */
+export const buildExcludedIndexedQuery = (
+  excludeFromIndexPath?: string,
+): FilterQuery<unknown> | null => {
   if (excludeFromIndexPath == null) {
     return null;
   }
@@ -191,7 +218,7 @@ const buildExcludedIndexedQuery = (excludeFromIndexPath?: string): FilterQuery<u
     $or: [
       { _meiliIndex: true },
       { _meiliIndexAttempted: true },
-      { _meiliIndex: false, _meiliCleanupVersion: { $exists: false } },
+      { _meiliIndex: false, _meiliCleanupVersion: null },
     ],
   };
 };
@@ -304,6 +331,7 @@ const createMeiliMongooseModel = ({
       '+_meiliIndex',
       '+_meiliIndexAttempted',
       '+_meiliIndexVersion',
+      '+_meiliIndexSchemaVersion',
       'isTemporary',
       'expiredAt',
       'unfinished',
@@ -378,7 +406,13 @@ const createMeiliMongooseModel = ({
         // eslint-disable-next-line no-restricted-syntax -- versioned internal bookkeeping must not re-enter document middleware
         const acknowledgement = await doc.collection.updateOne(
           { _id: doc._id as Types.ObjectId, _meiliIndexVersion: version },
-          { $set: { _meiliIndex: true, _meiliCleanupVersion: meiliCleanupVersion } },
+          {
+            $set: {
+              _meiliIndex: true,
+              _meiliCleanupVersion: meiliCleanupVersion,
+              _meiliIndexSchemaVersion: MEILI_INDEX_SCHEMA_VERSION,
+            },
+          },
         );
         if (acknowledgement.matchedCount > 0) {
           return;
@@ -412,36 +446,49 @@ const createMeiliMongooseModel = ({
     static async getSyncProgress(this: SchemaWithMeiliMethods): Promise<SyncProgress> {
       const indexableQuery = getIndexableQuery();
       const excludedIndexedQuery = getExcludedIndexedQuery();
-      const [totalDocuments, indexedDocuments, pendingIndexing, pendingCleanup] = await Promise.all(
-        [
-          this.countDocuments(indexableQuery),
-          this.countDocuments({
-            ...indexableQuery,
-            _meiliIndex: true,
-          }),
-          this.countDocuments({
-            ...indexableQuery,
-            _meiliIndex: { $ne: true },
-            _meiliIndexAttempted: true,
-          }),
-          excludedIndexedQuery == null
-            ? Promise.resolve(0)
-            : this.countDocuments(excludedIndexedQuery),
+      const needsIndexingQuery: FilterQuery<unknown> = {
+        $and: [
+          indexableQuery,
+          {
+            $or: [
+              { _meiliIndex: { $ne: true }, _meiliIndexAttempted: true },
+              {
+                _meiliIndex: true,
+                _meiliIndexSchemaVersion: { $ne: MEILI_INDEX_SCHEMA_VERSION },
+              },
+            ],
+          },
         ],
-      );
+      };
+      const [totalDocuments, totalProcessed, pendingIndexing, pendingCleanup] = await Promise.all([
+        this.countDocuments(indexableQuery),
+        this.countDocuments({
+          $and: [
+            indexableQuery,
+            {
+              _meiliIndex: true,
+              _meiliIndexSchemaVersion: MEILI_INDEX_SCHEMA_VERSION,
+            },
+          ],
+        }),
+        this.countDocuments(needsIndexingQuery),
+        excludedIndexedQuery == null
+          ? Promise.resolve(0)
+          : this.countDocuments(excludedIndexedQuery),
+      ]);
 
       return {
-        totalProcessed: indexedDocuments,
+        totalProcessed,
         totalDocuments,
         pendingIndexing,
         pendingCleanup,
-        isComplete: indexedDocuments === totalDocuments && pendingCleanup === 0,
+        isComplete: totalProcessed === totalDocuments && pendingCleanup === 0,
       };
     }
 
     /**
      * Synchronizes data between the MongoDB collection and the MeiliSearch index by
-     * incrementally indexing only non-temporary documents where `_meiliIndex` is not `true`.
+     * incrementally indexing only non-temporary documents that are unindexed or stale.
      * */
     static async syncWithMeili(this: SchemaWithMeiliMethods): Promise<void> {
       const startTime = Date.now();
@@ -453,6 +500,7 @@ const createMeiliMongooseModel = ({
       );
 
       // Get approximate total count for raw estimation, the sync should not overcome this number
+      // eslint-disable-next-line no-restricted-syntax -- a collection-wide estimate is the quantity wanted here: it bounds a full-index sync and only feeds a progress log, so a tenant-scoped count would be wrong, not just unnecessary.
       const approxTotalCount = await this.estimatedDocumentCount();
       logger.info(
         `[syncWithMeili] Approximate total number of all ${collectionName}: ${approxTotalCount}`,
@@ -474,8 +522,18 @@ const createMeiliMongooseModel = ({
       while (hasMore) {
         const indexableQuery = getIndexableQuery();
         const query: FilterQuery<unknown> = {
-          ...indexableQuery,
-          _meiliIndex: { $ne: true },
+          $and: [
+            indexableQuery,
+            {
+              $or: [
+                { _meiliIndex: { $ne: true } },
+                {
+                  _meiliIndex: true,
+                  _meiliIndexSchemaVersion: { $ne: MEILI_INDEX_SCHEMA_VERSION },
+                },
+              ],
+            },
+          ],
         };
 
         try {
@@ -548,7 +606,13 @@ const createMeiliMongooseModel = ({
         // original conversation/message timestamps (fixes sidebar chronological sort).
         await this.updateMany(
           { _id: { $in: docsIds } },
-          { $set: { _meiliIndex: true, _meiliCleanupVersion: meiliCleanupVersion } },
+          {
+            $set: {
+              _meiliIndex: true,
+              _meiliCleanupVersion: meiliCleanupVersion,
+              _meiliIndexSchemaVersion: MEILI_INDEX_SCHEMA_VERSION,
+            },
+          },
           { timestamps: false },
         );
       } catch (error) {
@@ -562,12 +626,34 @@ const createMeiliMongooseModel = ({
      * scanning the complete Meili index. The Mongo marker is cleared only
      * after Meili confirms deletion, so interrupted cleanup is retried.
      */
-    static async cleanupExcludedMeiliIndex(this: SchemaWithMeiliMethods): Promise<void> {
-      const excludedIndexedQuery = getExcludedIndexedQuery();
+    static async cleanupExcludedMeiliIndex(
+      this: SchemaWithMeiliMethods,
+      scope?: { user: string; conversationId: string },
+    ): Promise<void> {
+      const excludedIndexedQuery = scope
+        ? {
+            ...scope,
+            isTemporary: true,
+            $or: [
+              { _meiliIndex: true },
+              { _meiliIndexAttempted: true },
+              { _meiliIndex: false, _meiliCleanupVersion: null },
+            ],
+          }
+        : getExcludedIndexedQuery();
       if (excludedIndexedQuery == null) {
         return;
       }
 
+      if (scope) {
+        // An older detached indexing task must re-read the converted row before it
+        // can acknowledge a stale snapshot after this deletion.
+        await this.updateMany(
+          excludedIndexedQuery,
+          { $set: { _meiliIndexVersion: randomUUID() } },
+          { timestamps: false },
+        );
+      }
       const { batchSize, delayMs } = syncConfig;
       while (true) {
         const pendingExcludedDocuments = await this.find(excludedIndexedQuery)
@@ -685,6 +771,123 @@ const createMeiliMongooseModel = ({
     }
 
     /**
+     * Reconciles documents indexed before `user` joined the projection, which no
+     * user-scoped search can return. One whose MongoDB record is still indexable and
+     * owned is queued for reindexing rather than deleted, so the next sync replaces it
+     * with its owner; the rest are deleted. Skipped until `user` is filterable, which
+     * the filter needs, or while the index does not exist.
+     */
+    static async cleanupOwnerlessMeiliIndex(this: SchemaWithMeiliMethods): Promise<void> {
+      const { batchSize, delayMs } = syncConfig;
+      let offset = 0;
+      let deleted = 0;
+      let requeued = 0;
+      let previousPage: string | undefined;
+      let expectedTotal: number | undefined;
+
+      let settings: Awaited<ReturnType<typeof index.getSettings>>;
+      try {
+        settings = await index.getSettings();
+      } catch (error) {
+        if ((error as { code?: string }).code === 'index_not_found') {
+          return;
+        }
+        throw error;
+      }
+      if (!settings.filterableAttributes?.includes('user')) {
+        return;
+      }
+
+      /**
+       * Marks the owned, indexable records among `ids` for the next sync. A fresh
+       * version makes an in-flight write's acknowledgement miss, so that writer
+       * reloads and submits the document again instead of marking it indexed.
+       */
+      const requeue = async (ids: string[]): Promise<Set<string>> => {
+        const owned = await this.find({
+          $and: [getIndexableQuery(), { [primaryKey]: { $in: ids }, user: { $nin: [null, ''] } }],
+        })
+          .select(primaryKey)
+          .lean();
+        if (owned.length > 0) {
+          await this.updateMany(
+            { _id: { $in: owned.map((doc: Record<string, unknown>) => doc._id) } },
+            {
+              $set: {
+                _meiliIndex: false,
+                _meiliIndexAttempted: true,
+                _meiliIndexVersion: randomUUID(),
+              },
+            },
+            { timestamps: false },
+          );
+          requeued += owned.length;
+        }
+        return new Set(owned.map((doc: Record<string, unknown>) => String(doc[primaryKey])));
+      };
+
+      while (true) {
+        const batch = await index.getDocuments({
+          filter: ownerlessFilter,
+          fields: [primaryKey],
+          limit: batchSize,
+          offset,
+        });
+        /** Documents repaired by concurrent saves leave the filter and shift later ones back. */
+        const shortfall = expectedTotal == null ? 0 : expectedTotal - batch.total;
+        expectedTotal = batch.total;
+        if (shortfall > 0 && offset > 0) {
+          offset = Math.max(0, offset - shortfall);
+          previousPage = undefined;
+          continue;
+        }
+        if (batch.results.length === 0) {
+          break;
+        }
+
+        const ids = batch.results.map((doc) => String(doc[primaryKey]));
+        const page = `${offset}:${ids.join(',')}`;
+        if (page === previousPage) {
+          throw new Error(`Ownerless cleanup of ${index.uid} made no progress`);
+        }
+        previousPage = page;
+
+        const owned = await requeue(ids);
+        const orphans = ids.filter((id) => !owned.has(id));
+        if (orphans.length > 0) {
+          const deletion = await index.deleteDocuments(orphans);
+          const deletionTask = await client.waitForTask(deletion.taskUid, {
+            timeOutMs: meiliRequestTimeoutMs,
+            intervalMs: 100,
+          });
+          if (deletionTask.status !== 'succeeded') {
+            throw new Error(
+              `Meili cleanup task ${deletion.taskUid} ended with ${deletionTask.status}`,
+            );
+          }
+          deleted += orphans.length;
+          expectedTotal -= orphans.length;
+          /** A record that became indexable meanwhile may have lost a fresh document. */
+          await requeue(orphans);
+        }
+
+        if (batch.results.length < batchSize) {
+          break;
+        }
+        offset += owned.size;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+
+      if (deleted > 0 || requeued > 0) {
+        logger.info(
+          `[cleanupOwnerlessMeiliIndex] ${index.uid}: deleted ${deleted} orphaned and queued ${requeued} owned documents for reindexing`,
+        );
+      }
+    }
+
+    /**
      * Updates settings for the MeiliSearch index
      */
     static async setMeiliIndexSettings(settings: Record<string, unknown>): Promise<unknown> {
@@ -708,7 +911,7 @@ const createMeiliMongooseModel = ({
 
         const projection = Object.keys(this.schema.obj).reduce<Record<string, number>>(
           (results, key) => {
-            if (!key.startsWith('$')) {
+            if (!key.startsWith('$') && this.schema.path(key)?.options?.select !== false) {
               results[key] = 1;
             }
             return results;
@@ -912,6 +1115,11 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
       required: false,
       select: false,
     },
+    _meiliIndexSchemaVersion: {
+      type: Number,
+      required: false,
+      select: false,
+    },
     _meiliCleanupVersion: {
       type: Number,
       required: false,
@@ -941,14 +1149,21 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
         },
       },
     );
+    /* Serves the legacy branch of `buildExcludedIndexedQuery`. MongoDB rewrites
+     * `$exists: false` into `$not`, which no `partialFilterExpression` accepts, so the
+     * unstamped state is expressed as a null equality: it admits an absent or null
+     * `_meiliCleanupVersion` and keeps every already-stamped document out, which is what
+     * bounds this index to the shrinking legacy population rather than to every
+     * excluded document ever written. Cleanup stamps the version, and the document
+     * leaves the index. */
     schema.index(
       { _meiliIndex: 1, _meiliCleanupVersion: 1, [options.primaryKey]: 1 },
       {
-        name: 'meili_excluded_legacy_cleanup_v3',
+        name: 'meili_excluded_legacy_cleanup_v4',
         partialFilterExpression: {
           [options.excludeFromIndexPath]: { $exists: true },
           _meiliIndex: { $eq: false },
-          _meiliCleanupVersion: { $exists: false },
+          _meiliCleanupVersion: { $eq: null },
         },
       },
     );
@@ -1083,6 +1298,10 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
   });
 
   schema.pre('findOneAndUpdate', function (next) {
+    if (queriesWithoutMeiliIndexing.has(this)) {
+      next();
+      return;
+    }
     const query = this as Query<unknown, unknown>;
     if (meiliEnabled) {
       const version = new mongoose.Types.ObjectId().toString();
@@ -1222,23 +1441,28 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
       const savedDoc = doc;
       const model = (this as Query<unknown, DocumentWithMeiliIndex>).model;
       next();
-      runDetachedMeiliOperation(
-        getOperationKey(savedDoc),
+      void runAfterTransaction(
+        (this as Query<unknown, DocumentWithMeiliIndex>).getOptions().session ?? undefined,
         async () => {
-          const latestDoc = await model
-            .findById(savedDoc._id)
-            .select(
-              [
-                '+_meiliIndex',
-                '+_meiliIndexAttempted',
-                '+_meiliIndexVersion',
-                ...(privateExcludedPath == null ? [] : [`+${privateExcludedPath}`]),
-              ].join(' '),
-            )
-            .exec();
-          await latestDoc?.addObjectToMeili?.(completeDetachedOperation);
+          runDetachedMeiliOperation(
+            getOperationKey(savedDoc),
+            async () => {
+              const latestDoc = await model
+                .findById(savedDoc._id)
+                .select(
+                  [
+                    '+_meiliIndex',
+                    '+_meiliIndexAttempted',
+                    '+_meiliIndexVersion',
+                    ...(privateExcludedPath == null ? [] : [`+${privateExcludedPath}`]),
+                  ].join(' '),
+                )
+                .exec();
+              await latestDoc?.addObjectToMeili?.(completeDetachedOperation);
+            },
+            '[mongoMeili] Detached findOneAndUpdate indexing failed:',
+          );
         },
-        '[mongoMeili] Detached findOneAndUpdate indexing failed:',
       );
     },
   );

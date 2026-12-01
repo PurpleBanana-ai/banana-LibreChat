@@ -4,6 +4,7 @@ const {
   preAuthTenantMiddleware,
   createRequireApiKeyAuth,
   createRemoteAgentAuth,
+  createAgentManagementAuth,
   createCheckAgentTriggerAccess,
   createCheckRemoteAgentAccess,
 } = require('@librechat/api');
@@ -12,8 +13,12 @@ const { getAppConfig } = require('~/server/services/Config');
 const db = require('~/models');
 
 const apiKeyMiddleware = createRequireApiKeyAuth({
+  authorizeBinding: (...args) =>
+    require('~/server/services/ChannelAuthority').authorizeChannelResponseKeyRequest(...args),
   validateAgentApiKey: db.validateAgentApiKey,
+  validateBoundAgentApiKey: db.validateBoundAgentApiKey,
   findUser: db.findUser,
+  isPrincipalActive: db.isAgentTriggerPrincipalActive,
 });
 
 const requireRemoteAgentAuth = createRemoteAgentAuth({
@@ -21,7 +26,19 @@ const requireRemoteAgentAuth = createRemoteAgentAuth({
   findUser: db.findUser,
   getRolesByNames: db.findRolesByNames,
   updateUser: db.updateUser,
+  isPrincipalActive: db.isAgentTriggerPrincipalActive,
   getAppConfig,
+  recordAuditEntry: db.recordAuditEntry,
+});
+
+const managementAuthDeps = {
+  findUser: db.findUser,
+  isPrincipalActive: db.isAgentTriggerPrincipalActive,
+  getAppConfig,
+};
+const requireAgentManagementAuth = createAgentManagementAuth(managementAuthDeps);
+const requireConversationReadAuth = createAgentManagementAuth(managementAuthDeps, {
+  requireConversationRead: true,
 });
 
 const checkRemoteAgentsFeature = generateCheckAccess({
@@ -43,5 +60,7 @@ module.exports = {
   checkAgentTriggerPermission,
   preAuthTenantMiddleware,
   requireRemoteAgentAuth,
+  requireAgentManagementAuth,
+  requireConversationReadAuth,
   checkRemoteAgentsFeature,
 };
